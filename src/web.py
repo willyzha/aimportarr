@@ -2308,7 +2308,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <th style="min-width: 320px;">Release / Item Title</th>
               <th style="width: 120px;">Category</th>
               <th style="width: 90px;">Status</th>
-              <th style="width: 140px;">AI Model & Conf.</th>
+              <th style="width: 140px;" title="Decider (Rule or AI Model) and confidence score">Decider / Model</th>
               <th class="col-action" style="width: 108px; min-width: 108px; max-width: 108px; text-align: center;">Action</th>
               <th style="width: 30px;"></th>
             </tr>
@@ -3638,6 +3638,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
     }
 
+    function isAiDecider(model) {
+      if (!model) return false;
+      const m = model.toLowerCase();
+      if (m.startsWith('sonarr (') || m.startsWith('radarr (')) return false;
+      if (m.includes('rule') || m.includes('direct match') || m.includes('extracted archive')) return false;
+      return true;
+    }
+
     function renderHistoryTable(items) {
       const tbody = document.getElementById('history-table-body');
       const cardsContainer = document.getElementById('history-cards-container');
@@ -3674,6 +3682,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const statusTooltip = getStatusTooltip(normStatus);
           const isOpen = openReasoningIds.has(Number(item.id));
           const trig = getTriggerInfo(item);
+          const isAi = isAiDecider(item.model);
+          const deciderHeader = isAi ? '🤖 AI Reasoning &amp; Decision Details' : '📋 Rule Decision &amp; Details';
+          const deciderMetaLabel = isAi ? 'AI Model' : 'Decider';
 
           return `
             <tr class="clickable-row" onclick="toggleReasoning(${item.id})">
@@ -3716,11 +3727,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                     <div class="reasoning-body">${escapeHtml(item.details)}</div>
                   </div>` : ''}
                   <div class="reasoning-section">
-                    <div class="reasoning-header">🤖 AI Reasoning &amp; Decision Details</div>
+                    <div class="reasoning-header">${deciderHeader}</div>
                     <div class="reasoning-body" style="white-space: pre-wrap; line-height: 1.5;">${escapeHtml(item.reasoning || item.details || 'No reasoning details recorded.')}</div>
                   </div>
+                  ${(item.category === 'already_imported' && /S\\d{2}\\.Complete|Season\\s*\\d+/i.test(item.title)) ? `
+                  <div class="reasoning-section" style="margin-top: 0.5rem; padding: 0.45rem 0.65rem; background: rgba(59, 130, 246, 0.08); border-left: 3px solid #3b82f6; border-radius: 4px; font-size: 0.74rem; color: var(--text-muted); line-height: 1.45;">
+                    💡 <strong>Packaging Note:</strong> Uploader packaged this release in a season folder (e.g. <code>.Complete.</code>), but all required episodes were already satisfied in your library. AImportarr dismissed the stuck queue item without modifying files.
+                  </div>` : ''}
                   <div class="reasoning-meta">
-                    ID: #${item.id} &bull; Time: ${formatDateTime(item.timestamp)} &bull; Model: ${escapeHtml(modelText)} &bull; Confidence: ${confText}
+                    ID: #${item.id} &bull; Time: ${formatDateTime(item.timestamp)} &bull; ${deciderMetaLabel}: ${escapeHtml(modelText)} &bull; Confidence: ${confText}
                   </div>
                 </div>
               </td>
@@ -3742,6 +3757,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const statusTooltip = getStatusTooltip(normStatus);
           const isOpen = openReasoningIds.has(Number(item.id));
           const trig = getTriggerInfo(item);
+          const isAi = isAiDecider(item.model);
+          const deciderHeader = isAi ? '🤖 AI Reasoning &amp; Decision Details' : '📋 Rule Decision &amp; Details';
+          const deciderMetaLabel = isAi ? 'AI Model' : 'Decider';
 
           return `
             <div class="history-mobile-card clickable-row" onclick="toggleReasoning(${item.id})">
@@ -3774,7 +3792,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                   ${formatCategoryBadge(item.category)}
                 </div>
                 <div style="display: flex; align-items: center; gap: 0.35rem;">
-                  <span style="color: var(--text-dim);">AI:</span>
+                  <span style="color: var(--text-dim);">${isAi ? 'AI:' : 'Decider:'}</span>
                   <span style="font-weight: 600; color: var(--text-main);">${confText}</span>
                   <span style="color: var(--text-muted); font-size: 0.7rem;">(${escapeHtml(modelText)})</span>
                 </div>
@@ -3805,11 +3823,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                     <div class="reasoning-body">${escapeHtml(item.details)}</div>
                   </div>` : ''}
                   <div class="reasoning-section">
-                    <div class="reasoning-header">🤖 AI Reasoning &amp; Decision Details</div>
+                    <div class="reasoning-header">${deciderHeader}</div>
                     <div class="reasoning-body" style="white-space: pre-wrap; line-height: 1.5;">${escapeHtml(item.reasoning || item.details || 'No reasoning details recorded.')}</div>
                   </div>
+                  ${(item.category === 'already_imported' && /S\\d{2}\\.Complete|Season\\s*\\d+/i.test(item.title)) ? `
+                  <div class="reasoning-section" style="margin-top: 0.5rem; padding: 0.45rem 0.65rem; background: rgba(59, 130, 246, 0.08); border-left: 3px solid #3b82f6; border-radius: 4px; font-size: 0.74rem; color: var(--text-muted); line-height: 1.45;">
+                    💡 <strong>Packaging Note:</strong> Uploader packaged this release in a season folder (e.g. <code>.Complete.</code>), but all required episodes were already satisfied in your library. AImportarr dismissed the stuck queue item without modifying files.
+                  </div>` : ''}
                   <div class="reasoning-meta">
-                    ID: #${item.id} &bull; Time: ${formatDateTime(item.timestamp)} &bull; Model: ${escapeHtml(modelText)} &bull; Confidence: ${confText}
+                    ID: #${item.id} &bull; Time: ${formatDateTime(item.timestamp)} &bull; ${deciderMetaLabel}: ${escapeHtml(modelText)} &bull; Confidence: ${confText}
                   </div>
                 </div>
               </div>

@@ -184,6 +184,22 @@ class DatabaseManager:
                       AND status = 'imported'
                       AND (details LIKE '%0 existing file(s) kept on disk%' OR details LIKE '%movie file already imported%');
                 """)
+                # Also clean up misleading legacy reasoning claiming "Season pack delivered..." when 0 files were imported
+                conn.execute("""
+                    UPDATE processed_items
+                    SET reasoning = 'Download redundant: all episode(s) were already imported in Sonarr at an earlier time. Dismissed stuck download from queue.'
+                    WHERE category = 'already_imported'
+                      AND app = 'Sonarr'
+                      AND reasoning LIKE 'Season pack delivered %'
+                      AND (details LIKE '%0 imported%' OR details LIKE '%already in library%');
+                """)
+                conn.execute("""
+                    UPDATE processed_items
+                    SET reasoning = 'Download redundant: movie was already imported in Radarr at an earlier time. Dismissed stuck download from queue.'
+                    WHERE category = 'already_imported'
+                      AND app = 'Radarr'
+                      AND (details LIKE '%0 imported%' OR details LIKE '%already in library%');
+                """)
 
             logger.info(f"SQLite database initialized at '{self.db_path}' (Retention: {self.retention_days} days)")
             self.purge_old_records()

@@ -1169,7 +1169,42 @@ class ContainerSmokeTests(unittest.TestCase):
             finally:
                 db.close()
 
-        # 4. Web UI verification
+            # 4. Legacy reasoning migration verification
+            import sqlite3
+            db_path_legacy = str(Path(tmp_dir) / "test_legacy.db")
+            conn = sqlite3.connect(db_path_legacy)
+            conn.execute("""
+            CREATE TABLE processed_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                status TEXT NOT NULL,
+                confidence REAL,
+                model TEXT,
+                reasoning TEXT,
+                details TEXT,
+                retry_requested INTEGER DEFAULT 0
+            );
+            """)
+            conn.execute("""
+            INSERT INTO processed_items (timestamp, app, title, category, status, confidence, model, reasoning, details)
+            VALUES ('2026-10-31T14:21:01Z', 'Sonarr', '[百日谎言].100.Days.of.Deception.S01.Complete', 'already_imported', 'dismissed', 1.0, 'Sonarr (Quality Rule)', 'Season pack delivered 1 missing episode(s); remaining 0 file(s) already on disk at equal/higher quality', 'All file(s) already in library (0 imported, queue cleared)');
+            """)
+            conn.commit()
+            conn.close()
+
+            db_migrated = DatabaseManager(db_path=db_path_legacy)
+            try:
+                hist = db_migrated.get_processed_history(page=1)
+                self.assertEqual(len(hist["items"]), 1)
+                self.assertIn("Download redundant: all episode(s) were already imported in Sonarr", hist["items"][0]["reasoning"])
+                self.assertNotIn("Season pack delivered", hist["items"][0]["reasoning"])
+            finally:
+                db_migrated.close()
+
+        # 5. Web UI verification
         self.assertIn("trigger-pill", RENDERED_DASHBOARD_HTML)
         self.assertIn('data-trigger="queue"', RENDERED_DASHBOARD_HTML)
         self.assertIn('data-trigger="automated"', RENDERED_DASHBOARD_HTML)
@@ -1177,6 +1212,10 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assertIn("cat-already-imported", RENDERED_DASHBOARD_HTML)
         self.assertIn("setTriggerFilter", RENDERED_DASHBOARD_HTML)
         self.assertIn("formatCategoryBadge", RENDERED_DASHBOARD_HTML)
+        self.assertIn("isAiDecider", RENDERED_DASHBOARD_HTML)
+        self.assertIn("Decider / Model", RENDERED_DASHBOARD_HTML)
+        self.assertIn("Rule Decision", RENDERED_DASHBOARD_HTML)
+        self.assertIn("Packaging Note", RENDERED_DASHBOARD_HTML)
 
 if __name__ == "__main__":
     unittest.main()
