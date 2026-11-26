@@ -2057,6 +2057,7 @@ class QualityEnforcementTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gemini_stage2_prompt_pruning(self):
         """Verify Gemini evaluate_import_decision prunes Library Candidates and Raw Files on Disk when redundant."""
+        import json
         from src.ai.gemini import GeminiProvider
         provider = GeminiProvider(api_key="fake-test-key", model="gemini-2.5-flash")
 
@@ -2134,7 +2135,372 @@ class QualityEnforcementTests(unittest.IsolatedAsyncioTestCase):
         prompt_3 = captured_prompts[-1]
         self.assertIn("Library Candidates (if media unknown):", prompt_3)
 
+    async def test_gemini_stage2_chunks_all_36_files_and_short_circuits_on_reject(self):
+        """Verify GeminiProvider.evaluate_import_decision chunks >25 files across batches and stops early if chunk 1 rejects."""
+        import json
+        from src.ai.gemini import GeminiProvider
+        provider = GeminiProvider(api_key="test-key", model="gemini-3.5-flash-lite")
 
+        batch_sizes = []
+
+        async def mock_call(prompt, schema, operation="ai", item_title=None, system_instruction=None):
+            marker = "Candidate Files from /manualimport: "
+            part = prompt.split(marker, 1)[1].split("\nExisting Imported Files", 1)[0]
+            items = json.loads(part)
+            batch_sizes.append(len(items))
+            files_out = [
+                {
+                    "path": it["path"],
+                    "season_number": 1,
+                    "episode_numbers": [it["episodes"][0]["episode"]],
+                }
+                for it in items
+            ]
+            return {
+                "reasoning": "Matched all files in batch",
+                "decision": "import",
+                "matched_media_id": 361,
+                "files_to_import": files_out,
+                "category_tag": "id_match",
+                "confidence": 0.96,
+            }, "{}", None
+
+        provider._call_gemini_with_raw = mock_call
+
+        files_36 = [
+            {
+                "path": f"/downloads/Moment/S01E{ep:02d}.mkv",
+                "name": f"S01E{ep:02d}.mkv",
+                "size": 700_000_000,
+                "episodes": [{"id": 2400 + ep, "season": 1, "episode": ep}],
+                "rejections": ["Matched by ID"],
+            }
+            for ep in range(1, 37)
+        ]
+
+        res = await provider.evaluate_import_decision(
+            media_type="series",
+            release_title="A.Moment.But.Forever.S01.1080p",
+            folder_name="A.Moment.But.Forever.S01.1080p",
+            queue_messages=["Matched by ID"],
+            candidate_media={"id": 361, "title": "A Moment But Forever", "year": 2025, "aliases": []},
+            library_candidates=None,
+            manual_import_files=files_36,
+            existing_disk_files=[],
+            known_episodes=[{"id": 2400 + ep, "season": 1, "episode": ep, "hasFile": False} for ep in range(1, 37)],
+        )
+        self.assertEqual(batch_sizes, [25, 11])
+        self.assertEqual(res.decision, "import")
+        self.assertEqual(len(res.files_to_import), 36)
+        self.assertIn("across 2 batches", res.reasoning)
+
+        # Short-circuit if chunk 1 rejects
+        batch_sizes.clear()
+
+        async def mock_reject_call(prompt, schema, operation="ai", item_title=None, system_instruction=None):
+            batch_sizes.append(1)
+            return {
+                "reasoning": "Wrong series",
+                "decision": "reject_keep_in_client",
+                "matched_media_id": None,
+                "files_to_import": [],
+                "category_tag": "wrong_media",
+                "confidence": 0.99,
+            }, "{}", None
+
+        provider._call_gemini_with_raw = mock_reject_call
+        res_rej = await provider.evaluate_import_decision(
+            media_type="series",
+            release_title="Wrong.Show.S01",
+            folder_name="Wrong.Show.S01",
+            queue_messages=[],
+            candidate_media={"id": 361, "title": "A Moment But Forever", "year": 2025, "aliases": []},
+            library_candidates=None,
+            manual_import_files=files_36,
+            existing_disk_files=[],
+        )
+        self.assertEqual(len(batch_sizes), 1)
+        self.assertEqual(res_rej.decision, "reject_keep_in_client")
+
+    async def test_find_completed_existing_download_qbit_and_history_fallback(self):
+        """Verify completed torrent detection via Sonarr history + qBittorrent API (with remote path mapping) and fallback."""
+        release = {
+            "guid": "https://avistaz.to/torrent/301060",
+            "title": "A Moment But Forever S01 (2025) 1080p WEB-DL-MrHulk",
+            "infoUrl": "https://avistaz.to/torrent/301060",
+            "size": 25000000000,
+        }
+        history = [
+            {
+                "eventType": "grabbed",
+                "downloadId": "B02353E316A441B18FBCEBDD8547C12F71FEF71A",
+                "sourceTitle": "A Moment But Forever S01 (2025) 1080p WEB-DL-MrHulk",
+                "data": {"guid": "https://avistaz.to/torrent/301060"},
+            },
+            {
+                "eventType": "downloadFolderImported",
+                "downloadId": "B02353E316A441B18FBCEBDD8547C12F71FEF71A",
+                "data": {"droppedPath": "/data/downloads/A.Moment.S01-MrHulk/ep01.mkv"},
+            },
+        ]
+        clients = [
+            {
+                "enable": True,
+                "implementation": "QBittorrent",
+                "fields": [
+                    {"name": "host", "value": "192.168.1.10"},
+                    {"name": "port", "value": 8081},
+                    {"name": "tvCategory", "value": "tv-sonarr"},
+                ],
+            }
+        ]
+        rpms = [{"host": "192.168.1.10", "remotePath": "/downloads", "localPath": "/data/downloads"}]
+
+        # Case 1: Completed torrent in qBittorrent with remote path mapping
+        with patch.object(self.sonarr, "get_series_history", new_callable=AsyncMock, return_value=history), \
+             patch.object(self.sonarr, "get_download_clients", new_callable=AsyncMock, return_value=clients), \
+             patch.object(self.sonarr, "get_remote_path_mappings", new_callable=AsyncMock, return_value=rpms), \
+             patch.object(
+                 self.sonarr,
+                 "_query_qbittorrent_torrents",
+                 new_callable=AsyncMock,
+                 return_value=[{
+                     "hash": "b02353e316a441b18fbcebdd8547c12f71fef71a",
+                     "name": "A.Moment.But.Forever.S01.1080p.iQ.WEB-DL-MrHulk",
+                     "progress": 1.0,
+                     "amount_left": 0,
+                     "state": "stalledUP",
+                     "content_path": "/downloads/A.Moment.S01-MrHulk",
+                 }],
+             ):
+            res = await self.sonarr.find_completed_existing_download(361, release)
+            self.assertIsNotNone(res)
+            self.assertTrue(res["completed"])
+            self.assertTrue(res["in_client"])
+            self.assertEqual(res["folder_path"], "/data/downloads/A.Moment.S01-MrHulk")
+            self.assertEqual(res["source"], "qbittorrent")
+
+        # Case 2: Actively downloading torrent in qBittorrent (completed=False)
+        with patch.object(self.sonarr, "get_series_history", new_callable=AsyncMock, return_value=history), \
+             patch.object(self.sonarr, "get_download_clients", new_callable=AsyncMock, return_value=clients), \
+             patch.object(self.sonarr, "get_remote_path_mappings", new_callable=AsyncMock, return_value=rpms), \
+             patch.object(
+                 self.sonarr,
+                 "_query_qbittorrent_torrents",
+                 new_callable=AsyncMock,
+                 return_value=[{
+                     "hash": "b02353e316a441b18fbcebdd8547c12f71fef71a",
+                     "name": "A.Moment.S01-MrHulk",
+                     "progress": 0.45,
+                     "amount_left": 5000000,
+                     "state": "downloading",
+                     "content_path": "/downloads/A.Moment.S01-MrHulk",
+                 }],
+             ):
+            res_dl = await self.sonarr.find_completed_existing_download(361, release)
+            self.assertIsNotNone(res_dl)
+            self.assertFalse(res_dl["completed"])
+            self.assertTrue(res_dl["in_client"])
+
+        # Case 3: qBittorrent unreachable (returns None) -> falls back to Sonarr history + manualimport
+        with patch.object(self.sonarr, "get_series_history", new_callable=AsyncMock, return_value=history), \
+             patch.object(self.sonarr, "get_download_clients", new_callable=AsyncMock, return_value=clients), \
+             patch.object(self.sonarr, "get_remote_path_mappings", new_callable=AsyncMock, return_value=[]), \
+             patch.object(self.sonarr, "_query_qbittorrent_torrents", new_callable=AsyncMock, return_value=None), \
+             patch.object(self.sonarr, "get_manual_import_items", new_callable=AsyncMock, return_value=[{"path": "/data/downloads/A.Moment.S01-MrHulk/ep04.mkv"}]) as mock_mi:
+            res_fb = await self.sonarr.find_completed_existing_download(361, release)
+            self.assertIsNotNone(res_fb)
+            self.assertTrue(res_fb["completed"])
+            self.assertEqual(res_fb["source"], "sonarr_history")
+            mock_mi.assert_called_once_with("/data/downloads/A.Moment.S01-MrHulk", download_id=None)
+
+    async def test_season_backfill_reimports_completed_qbit_torrent_with_retry_priority(self):
+        """Verify Season Backfill prioritizes Retry seasons, detects completed torrent in qBit, and re-imports only missing eps in copy mode."""
+        self.sonarr.backfill_config.max_seasons_per_run = 1
+        series_list = [
+            {
+                "id": 100,
+                "title": "Earlier Unretried Show",
+                "year": 2024,
+                "monitored": True,
+                "status": "ended",
+                "seasons": [{"seasonNumber": 1, "monitored": True}],
+            },
+            {
+                "id": 361,
+                "title": "A Moment But Forever",
+                "year": 2025,
+                "monitored": True,
+                "status": "ended",
+                "seasons": [{"seasonNumber": 1, "monitored": True}],
+            },
+        ]
+        # Episodes 1..25 on disk, 26..36 missing (11 missing)
+        episodes_361 = [
+            {
+                "id": 2400 + ep,
+                "seasonNumber": 1,
+                "episodeNumber": ep,
+                "title": f"Ep {ep}",
+                "monitored": True,
+                "hasFile": ep <= 25,
+                "airDateUtc": "2025-04-01T00:00:00Z",
+            }
+            for ep in range(1, 37)
+        ]
+        releases_361 = [
+            {
+                "guid": "guid-mrhulk",
+                "indexerId": 1,
+                "indexer": "AvistaZ (Prowlarr)",
+                "title": "A Moment But Forever S01 (2025) 1080p WEB-DL-MrHulk",
+                "fullSeason": True,
+                "seasonNumber": 1,
+                "protocol": "torrent",
+                "seeders": 10,
+                "rejected": True,
+                "rejections": ["Existing file on disk has equal CF score"],
+            }
+        ]
+        # Sonarr manualimport without seriesId returns all 36 files (episodes=[] due to ID_MATCH / unmapped series)
+        manual_files_36 = [
+            {
+                "path": f"/data/downloads/Moment.S01/A.Moment.S01E{ep:02d}.mkv",
+                "name": f"A.Moment.S01E{ep:02d}.mkv",
+                "size": 700_000_000,
+                "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
+                "languages": [{"id": 21, "name": "Korean"}],
+                "releaseGroup": "MrHulk",
+                "episodes": [],
+                "rejections": ["Unknown Series"],
+            }
+            for ep in range(1, 37)
+        ]
+
+        captured_ai_counts = []
+
+        async def mock_stage2(**kwargs):
+            files = kwargs["manual_import_files"]
+            captured_ai_counts.append(len(files))
+            return Stage2DecisionResult(
+                decision="import",
+                matched_media_id=361,
+                files_to_import=[
+                    ApprovedFileItem(
+                        path=f["path"],
+                        season_number=1,
+                        episode_numbers=[25 + idx + 1],
+                    )
+                    for idx, f in enumerate(files)
+                ],
+                category_tag="season_backfill",
+                confidence=0.98,
+                reasoning="Matched 11 missing episodes",
+                model_name="Gemini (gemini-3.5-flash-lite)",
+            )
+
+        self.mock_ai.evaluate_import_decision = AsyncMock(side_effect=mock_stage2)
+
+        def fake_latest_rec(keys):
+            if "backfill:sonarr:361:s01" in keys:
+                return {"id": 814, "status": "failed", "retry_requested": 1}
+            return None
+
+        recorded = []
+        with patch("src.sonarr.metrics.get_latest_item_record", side_effect=fake_latest_rec), \
+             patch("src.sonarr.metrics.is_item_attempted_within_days", return_value=True), \
+             patch("src.sonarr.metrics.record_processed_item", side_effect=lambda **kw: recorded.append(kw)), \
+             patch.object(self.sonarr, "get_all_series", new_callable=AsyncMock, return_value=series_list), \
+             patch.object(self.sonarr, "get_queue", new_callable=AsyncMock, return_value=[]), \
+             patch.object(self.sonarr, "get_series_episodes", new_callable=AsyncMock, return_value=episodes_361) as mock_get_eps, \
+             patch.object(self.sonarr, "get_episode_files", new_callable=AsyncMock, return_value=[]), \
+             patch.object(self.sonarr, "get_season_releases", new_callable=AsyncMock, return_value=releases_361), \
+             patch.object(
+                 self.sonarr,
+                 "find_completed_existing_download",
+                 new_callable=AsyncMock,
+                 return_value={
+                     "completed": True,
+                     "in_client": True,
+                     "download_id": "B023",
+                     "folder_path": "/data/downloads/Moment.S01",
+                     "torrent_name": "Moment.S01",
+                     "state": "stalledUP",
+                     "progress": 1.0,
+                     "source": "qbittorrent",
+                 },
+             ), \
+             patch.object(self.sonarr, "get_manual_import_items", new_callable=AsyncMock, return_value=manual_files_36), \
+             patch.object(self.sonarr, "grab_release", new_callable=AsyncMock) as mock_grab, \
+             patch.object(self.sonarr, "trigger_manual_import", new_callable=AsyncMock, return_value=True) as mock_import:
+
+            packs = await self.sonarr.run_season_pack_backfill(ai_provider=self.mock_ai)
+            self.assertEqual(packs, 1)
+            # Prioritized series 361 BEFORE 100
+            mock_get_eps.assert_called_once_with(361)
+            # Skipped duplicate grab_release
+            mock_grab.assert_not_called()
+            # Pre-filtered 25 already-on-disk files out, sending only the 11 missing episodes to Stage 2 AI
+            self.assertEqual(captured_ai_counts, [11])
+            # Imported all 11 missing episodes with importMode='copy' and NO downloadId
+            mock_import.assert_called_once()
+            imp_files = mock_import.call_args[0][0]
+            self.assertEqual(len(imp_files), 11)
+            self.assertTrue(all("downloadId" not in f for f in imp_files))
+            self.assertEqual(mock_import.call_args[1]["import_mode"], "copy")
+            self.assertEqual(recorded[0]["status"], "imported")
+            self.assertIn("Re-imported 11 missing episode(s)", recorded[0]["details"])
+
+    async def test_season_backfill_records_failed_grab_message(self):
+        """Verify failed grab in run_season_pack_backfill logs 'Failed to grab' with error instead of 'Grabbed'."""
+        series_list = [
+            {
+                "id": 50,
+                "title": "Failed Grab Show",
+                "year": 2025,
+                "monitored": True,
+                "status": "ended",
+                "seasons": [{"seasonNumber": 1, "monitored": True}],
+            }
+        ]
+        eps = [
+            {"id": 501, "seasonNumber": 1, "episodeNumber": 1, "monitored": True, "hasFile": False, "airDateUtc": "2025-01-01T00:00:00Z"}
+        ]
+        rels = [
+            {
+                "guid": "guid-fail",
+                "indexerId": 1,
+                "title": "Failed.Grab.Show.S01.1080p",
+                "fullSeason": True,
+                "seasonNumber": 1,
+                "protocol": "torrent",
+                "seeders": 5,
+                "rejected": False,
+                "rejections": [],
+            }
+        ]
+        mock_resp = MagicMock()
+        mock_resp.text = '{"message": "Download client failed to add torrent"}'
+        mock_err = Exception("HTTP 500 Internal Server Error")
+        mock_err.response = mock_resp
+
+        recorded = []
+        with patch("src.sonarr.metrics.is_item_attempted_within_days", return_value=False), \
+             patch("src.sonarr.metrics.record_processed_item", side_effect=lambda **kw: recorded.append(kw)), \
+             patch.object(self.sonarr, "get_all_series", new_callable=AsyncMock, return_value=series_list), \
+             patch.object(self.sonarr, "get_queue", new_callable=AsyncMock, return_value=[]), \
+             patch.object(self.sonarr, "get_series_episodes", new_callable=AsyncMock, return_value=eps), \
+             patch.object(self.sonarr, "get_season_releases", new_callable=AsyncMock, return_value=rels), \
+             patch.object(self.sonarr, "find_completed_existing_download", new_callable=AsyncMock, return_value=None), \
+             patch.object(self.sonarr, "_post", new_callable=AsyncMock, side_effect=mock_err):
+
+            packs = await self.sonarr.run_season_pack_backfill(ai_provider=self.mock_ai)
+            self.assertEqual(packs, 0)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["status"], "failed")
+            self.assertIn("Failed to grab season pack:", recorded[0]["details"])
+            self.assertIn("Download client failed to add torrent", recorded[0]["details"])
+            self.assertNotIn("Grabbed season pack", recorded[0]["details"])
 
 
 if __name__ == "__main__":

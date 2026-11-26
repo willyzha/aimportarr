@@ -468,3 +468,47 @@ class OllamaChunkingAndReasoningTests(unittest.IsolatedAsyncioTestCase):
             user_text = captured_payload["contents"][0]["parts"][0]["text"]
             self.assertIn("Show.S01E01.1080p", user_text)
             self.assertNotIn("Stage 2 Unified Import vs. Reject Evaluation Rules", user_text)
+
+    async def test_ollama_stage2_chunks_across_15_files(self):
+        """Verify OllamaProvider.evaluate_import_decision chunks >10 files into batches of 10 and merges approvals."""
+        provider = OllamaProvider(base_url="http://localhost:11434", model="qwen2.5:7b")
+
+        batch_counts = []
+
+        async def mock_batch(**kwargs):
+            files = kwargs["manual_import_files"]
+            batch_counts.append(len(files))
+            from src.ai.base import ApprovedFileItem, Stage2DecisionResult
+            return Stage2DecisionResult(
+                decision="import",
+                matched_media_id=10,
+                files_to_import=[
+                    ApprovedFileItem(path=f["path"], season_number=1, episode_numbers=[idx + 1])
+                    for idx, f in enumerate(files)
+                ],
+                category_tag="id_match",
+                confidence=0.92,
+                reasoning="Approved batch",
+                model_name=provider.name,
+            )
+
+        files_15 = [
+            {"path": f"/downloads/Show.S01E{ep:02d}.mkv", "name": f"Show.S01E{ep:02d}.mkv"}
+            for ep in range(1, 16)
+        ]
+
+        with patch.object(provider, "_evaluate_import_decision_batch", side_effect=mock_batch):
+            res = await provider.evaluate_import_decision(
+                media_type="series",
+                release_title="Show.S01.1080p",
+                folder_name="Show.S01",
+                queue_messages=[],
+                candidate_media={"id": 10, "title": "Target Show"},
+                library_candidates=None,
+                manual_import_files=files_15,
+                existing_disk_files=[],
+            )
+            self.assertEqual(batch_counts, [10, 5])
+            self.assertEqual(res.decision, "import")
+            self.assertEqual(len(res.files_to_import), 15)
+            self.assertIn("across 2 batches", res.reasoning)

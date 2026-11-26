@@ -536,6 +536,106 @@ class BaseAIProvider(ABC):
         """
         pass
 
+    async def _evaluate_import_decision_chunked(
+        self,
+        media_type: str,
+        release_title: str,
+        folder_name: str,
+        queue_messages: List[str],
+        candidate_media: Optional[Dict[str, Any]],
+        library_candidates: Optional[List[Dict[str, Any]]],
+        manual_import_files: List[Dict[str, Any]],
+        existing_disk_files: List[Dict[str, Any]],
+        known_episodes: Optional[List[Dict[str, Any]]],
+        raw_disk_files: Optional[List[str]],
+        chunk_size: int,
+        batch_fn: Any,
+    ) -> Stage2DecisionResult:
+        """Evaluate Stage 2 import decision across all candidate files in batches of `chunk_size`."""
+        if len(manual_import_files) <= chunk_size:
+            return await batch_fn(
+                media_type=media_type,
+                release_title=release_title,
+                folder_name=folder_name,
+                queue_messages=queue_messages,
+                candidate_media=candidate_media,
+                library_candidates=library_candidates,
+                manual_import_files=manual_import_files,
+                existing_disk_files=existing_disk_files,
+                known_episodes=known_episodes,
+                raw_disk_files=raw_disk_files,
+            )
+
+        chunks = [
+            manual_import_files[i : i + chunk_size]
+            for i in range(0, len(manual_import_files), chunk_size)
+        ]
+        res1: Stage2DecisionResult = await batch_fn(
+            media_type=media_type,
+            release_title=release_title,
+            folder_name=folder_name,
+            queue_messages=queue_messages,
+            candidate_media=candidate_media,
+            library_candidates=library_candidates,
+            manual_import_files=chunks[0],
+            existing_disk_files=existing_disk_files,
+            known_episodes=known_episodes,
+            raw_disk_files=raw_disk_files,
+        )
+        if res1.decision != "import":
+            return res1
+
+        batch_candidate_media = candidate_media
+        if (
+            res1.matched_media_id is not None
+            and (not batch_candidate_media or batch_candidate_media.get("id") != res1.matched_media_id)
+            and library_candidates
+        ):
+            matched_cand = next(
+                (c for c in library_candidates if c.get("id") == res1.matched_media_id),
+                None,
+            )
+            if matched_cand:
+                batch_candidate_media = matched_cand
+
+        merged_files: List[ApprovedFileItem] = []
+        seen_paths = set()
+        for f in res1.files_to_import:
+            if f.path not in seen_paths:
+                seen_paths.add(f.path)
+                merged_files.append(f)
+
+        min_confidence = res1.confidence
+        for chunk in chunks[1:]:
+            chunk_res: Stage2DecisionResult = await batch_fn(
+                media_type=media_type,
+                release_title=release_title,
+                folder_name=folder_name,
+                queue_messages=queue_messages,
+                candidate_media=batch_candidate_media,
+                library_candidates=None,
+                manual_import_files=chunk,
+                existing_disk_files=existing_disk_files,
+                known_episodes=known_episodes,
+                raw_disk_files=None,
+            )
+            if chunk_res.decision == "import":
+                min_confidence = min(min_confidence, chunk_res.confidence)
+                for f in chunk_res.files_to_import:
+                    if f.path not in seen_paths:
+                        seen_paths.add(f.path)
+                        merged_files.append(f)
+
+        return Stage2DecisionResult(
+            decision="import",
+            matched_media_id=res1.matched_media_id,
+            files_to_import=merged_files,
+            category_tag=res1.category_tag,
+            confidence=min_confidence,
+            reasoning=f"{res1.reasoning} (Evaluated {len(manual_import_files)} files across {len(chunks)} batches)",
+            model_name=res1.model_name,
+        )
+
     @abstractmethod
     async def evaluate_import_decision(
         self,

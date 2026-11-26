@@ -812,6 +812,34 @@ class GeminiProvider(BaseAIProvider):
         known_episodes: Optional[List[Dict[str, Any]]] = None,
         raw_disk_files: Optional[List[str]] = None,
     ) -> Stage2DecisionResult:
+        return await self._evaluate_import_decision_chunked(
+            media_type=media_type,
+            release_title=release_title,
+            folder_name=folder_name,
+            queue_messages=queue_messages,
+            candidate_media=candidate_media,
+            library_candidates=library_candidates,
+            manual_import_files=manual_import_files,
+            existing_disk_files=existing_disk_files,
+            known_episodes=known_episodes,
+            raw_disk_files=raw_disk_files,
+            chunk_size=25,
+            batch_fn=self._evaluate_import_decision_batch,
+        )
+
+    async def _evaluate_import_decision_batch(
+        self,
+        media_type: str,
+        release_title: str,
+        folder_name: str,
+        queue_messages: List[str],
+        candidate_media: Optional[Dict[str, Any]],
+        library_candidates: Optional[List[Dict[str, Any]]],
+        manual_import_files: List[Dict[str, Any]],
+        existing_disk_files: List[Dict[str, Any]],
+        known_episodes: Optional[List[Dict[str, Any]]] = None,
+        raw_disk_files: Optional[List[str]] = None,
+    ) -> Stage2DecisionResult:
         comp_candidates, comp_existing, comp_known = compact_stage2_context(
             manual_import_files=manual_import_files,
             existing_disk_files=existing_disk_files,

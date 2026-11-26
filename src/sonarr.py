@@ -1,6 +1,9 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 import logging
+import os
+import re
 import shutil
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, Set
@@ -100,6 +103,7 @@ class SonarrClient:
         self._attempted_backfill_keys: set = set()
         self._attempted_episode_retry_keys: set = set()
         self._grab_provenance_cache: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        self._last_grab_error: str = ""
         self.headers = {
             "X-Api-Key": self.api_key,
             "Content-Type": "application/json",
@@ -260,6 +264,7 @@ class SonarrClient:
         files_to_import: List[Dict[str, Any]],
         dry_run: Optional[bool] = None,
         category_tag: str = "imported",
+        import_mode: str = "auto",
     ) -> bool:
         """Submit the resolved files to Sonarr for execution and track command status."""
         if not files_to_import:
@@ -278,7 +283,7 @@ class SonarrClient:
         payload = {
             "name": "ManualImport",
             "files": files_to_import,
-            "importMode": "auto",
+            "importMode": import_mode,
         }
         try:
             logger.info(f"Submitting {len(files_to_import)} file(s) to Sonarr for import [{category_tag}]...")
@@ -1142,6 +1147,7 @@ class SonarrClient:
                     for r in m.get("rejections", [])
                 )
             ]
+            eligible_manual_items.sort(key=self._manual_item_sort_key)
 
             logger.info(f"  Running Stage 2 AI evaluation for '{title}'...")
             stage2 = await ai_provider.evaluate_import_decision(
@@ -1485,6 +1491,7 @@ class SonarrClient:
         release: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Force-grab a specific release via POST /api/v3/release (overriding existing-file rejections)."""
+        self._last_grab_error = ""
         if not guid or indexer_id is None:
             return False
 
@@ -1525,10 +1532,472 @@ class SonarrClient:
             return True
         except Exception as e:
             err_msg = str(e)
+            clean_err = err_msg
             if hasattr(e, "response") and getattr(e.response, "text", None):
-                err_msg += f" - Response: {e.response.text}"
+                resp_text = str(e.response.text)
+                err_msg += f" - Response: {resp_text}"
+                clean_err = resp_text
+                try:
+                    parsed = json.loads(resp_text)
+                    if isinstance(parsed, dict) and parsed.get("message"):
+                        clean_err = str(parsed["message"])
+                except Exception:
+                    pass
+            self._last_grab_error = clean_err[:200]
             logger.error(f"  ✖ Failed to force-grab release '{title}': {err_msg}")
             return False
+
+    @staticmethod
+    def _manual_item_sort_key(item: Dict[str, Any]) -> Tuple[int, int, str]:
+        """Sort key for manualimport files: season, episode, then name/path."""
+        eps = item.get("episodes") or []
+        name_or_path = str(item.get("name") or item.get("path") or "")
+        if eps:
+            s = min(int(e.get("seasonNumber") if e.get("seasonNumber") is not None else 9999) for e in eps)
+            ep = min(int(e.get("episodeNumber") if e.get("episodeNumber") is not None else 9999) for e in eps)
+            return (s, ep, name_or_path)
+        return (9999, 9999, name_or_path)
+
+    @staticmethod
+    def _normalize_release_name(name: str) -> str:
+        """Normalize a release or torrent name into lowercase alphanumeric tokens."""
+        return re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+
+    async def get_download_clients(self) -> List[Dict[str, Any]]:
+        """Fetch configured download clients from Sonarr."""
+        try:
+            res = await self._get("downloadclient")
+            return res if isinstance(res, list) else []
+        except Exception as e:
+            logger.debug(f"Failed to fetch download clients from Sonarr: {e}")
+            return []
+
+    async def get_remote_path_mappings(self) -> List[Dict[str, Any]]:
+        """Fetch remote path mappings configured in Sonarr."""
+        try:
+            res = await self._get("remotepathmapping")
+            return res if isinstance(res, list) else []
+        except Exception as e:
+            logger.debug(f"Failed to fetch remote path mappings from Sonarr: {e}")
+            return []
+
+    async def get_series_history(self, series_id: int) -> List[Dict[str, Any]]:
+        """Fetch full series history from Sonarr."""
+        try:
+            res = await self._get("history/series", params={"seriesId": series_id})
+            return res if isinstance(res, list) else []
+        except Exception as e:
+            logger.debug(f"Failed to fetch series history for series {series_id}: {e}")
+            return []
+
+    async def _query_qbittorrent_torrents(
+        self,
+        qbit_url: str,
+        hashes: Optional[List[str]] = None,
+        category: Optional[str] = None,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Query qBittorrent WebUI /api/v2/torrents/info, authenticating only if required."""
+        params: Dict[str, Any] = {}
+        if hashes:
+            params["hashes"] = "|".join(h.lower() for h in hashes if h)
+        elif category:
+            params["category"] = category
+
+        info_url = f"{qbit_url.rstrip('/')}/api/v2/torrents/info"
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(info_url, params=params)
+                if resp.status_code in (401, 403) and username and password:
+                    login_resp = await client.post(
+                        f"{qbit_url.rstrip('/')}/api/v2/auth/login",
+                        data={"username": username, "password": password},
+                    )
+                    if login_resp.status_code == 200 and "Ok" in (login_resp.text or ""):
+                        resp = await client.get(info_url, params=params)
+                if resp.status_code != 200:
+                    logger.debug(f"qBittorrent query '{info_url}' returned HTTP {resp.status_code}")
+                    return None
+                data = resp.json()
+                return data if isinstance(data, list) else None
+        except Exception as e:
+            logger.debug(f"qBittorrent query '{info_url}' failed: {e}")
+            return None
+
+    def _torrent_matches_release(
+        self, torrent: Dict[str, Any], norm_rel_title: str, rel_size: int
+    ) -> bool:
+        """Check whether a qBittorrent torrent matches a Sonarr release by title or size+token overlap."""
+        t_name = str(torrent.get("name") or "")
+        norm_t_name = self._normalize_release_name(t_name)
+        if not norm_t_name or not norm_rel_title:
+            return False
+        if norm_t_name == norm_rel_title:
+            return True
+        t_size = int(torrent.get("size") or 0)
+        if rel_size > 0 and t_size > 0 and abs(t_size - rel_size) / max(rel_size, 1) <= 0.01:
+            rel_tokens = {w for w in norm_rel_title.split() if len(w) > 1}
+            t_tokens = {w for w in norm_t_name.split() if len(w) > 1}
+            if rel_tokens and t_tokens and (len(rel_tokens & t_tokens) / len(rel_tokens)) >= 0.6:
+                return True
+        return False
+
+    async def find_completed_existing_download(
+        self, series_id: int, release: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Check whether a torrent release is already in qBittorrent (and whether it is completed),
+        falling back to Sonarr's import history + download folder if qBittorrent is unreachable.
+        """
+        try:
+            rel_title = str(release.get("title") or "")
+            rel_guid = str(release.get("guid") or "")
+            rel_info_url = str(release.get("infoUrl") or "")
+            rel_size = int(release.get("size") or 0)
+            norm_rel_title = self._normalize_release_name(rel_title)
+
+            candidate_hashes: List[str] = []
+            if release.get("infoHash"):
+                ih = str(release["infoHash"]).strip().upper()
+                if ih:
+                    candidate_hashes.append(ih)
+
+            history_folder_path: Optional[str] = None
+            history = await self.get_series_history(series_id)
+            for rec in history:
+                if rec.get("eventType") != "grabbed":
+                    continue
+                data = rec.get("data") or {}
+                rec_guid = str(data.get("guid") or "")
+                rec_info_url = str(data.get("nzbInfoUrl") or "")
+                rec_title_norm = self._normalize_release_name(str(rec.get("sourceTitle") or ""))
+                matched_hist = (
+                    (rel_guid and rec_guid == rel_guid)
+                    or (rel_info_url and rec_info_url == rel_info_url)
+                    or (norm_rel_title and rec_title_norm == norm_rel_title)
+                )
+                dl_id = str(rec.get("downloadId") or "").strip().upper()
+                if matched_hist and dl_id and dl_id not in candidate_hashes:
+                    candidate_hashes.append(dl_id)
+
+            if candidate_hashes:
+                hash_set = set(candidate_hashes)
+                for rec in history:
+                    if rec.get("eventType") != "downloadFolderImported":
+                        continue
+                    dl_id = str(rec.get("downloadId") or "").strip().upper()
+                    dropped = str((rec.get("data") or {}).get("droppedPath") or "").strip()
+                    if dl_id in hash_set and dropped:
+                        history_folder_path = str(Path(dropped).parent)
+                        break
+
+            # Step B: Query enabled qBittorrent clients configured in Sonarr
+            clients = await self.get_download_clients()
+            remote_mappings = await self.get_remote_path_mappings()
+            qbit_clients = [
+                c for c in clients
+                if c.get("enable", True) and str(c.get("implementation") or "").lower() == "qbittorrent"
+            ]
+
+            for dc in qbit_clients:
+                fields = {f.get("name"): f.get("value") for f in (dc.get("fields") or []) if f.get("name")}
+                host = str(fields.get("host") or "").strip()
+                port = fields.get("port")
+                if not host or not port:
+                    continue
+                scheme = "https" if fields.get("useSsl") else "http"
+                url_base = str(fields.get("urlBase") or "").strip().strip("/")
+                base_prefix = f"/{url_base}" if url_base else ""
+                qbit_url = f"{scheme}://{host}:{port}{base_prefix}"
+                tv_cat = str(fields.get("tvCategory") or "").strip() or None
+                username = str(fields.get("username") or "").strip() or None
+                password = str(fields.get("password") or "") or None
+
+                matched_torrent: Optional[Dict[str, Any]] = None
+                if candidate_hashes:
+                    by_hash = await self._query_qbittorrent_torrents(
+                        qbit_url, hashes=candidate_hashes, username=username, password=password
+                    )
+                    if by_hash:
+                        matched_torrent = by_hash[0]
+
+                if not matched_torrent:
+                    by_cat = await self._query_qbittorrent_torrents(
+                        qbit_url, category=tv_cat, username=username, password=password
+                    )
+                    if not by_cat and tv_cat:
+                        by_cat = await self._query_qbittorrent_torrents(
+                            qbit_url, category=None, username=username, password=password
+                        )
+                    for t in (by_cat or []):
+                        if self._torrent_matches_release(t, norm_rel_title, rel_size):
+                            matched_torrent = t
+                            break
+
+                if matched_torrent:
+                    progress = float(matched_torrent.get("progress") or 0.0)
+                    amount_left = matched_torrent.get("amount_left")
+                    state = str(matched_torrent.get("state") or "")
+                    incomplete_states = {
+                        "downloading", "metaDL", "stalledDL", "queuedDL",
+                        "allocating", "checkingDL", "error", "missingFiles",
+                    }
+                    is_completed = (progress >= 0.999 or amount_left == 0) and state not in incomplete_states
+
+                    raw_path = str(matched_torrent.get("content_path") or "").strip()
+                    if not raw_path:
+                        save_path = str(matched_torrent.get("save_path") or "").strip()
+                        t_name = str(matched_torrent.get("name") or "").strip()
+                        if save_path and t_name:
+                            raw_path = os.path.join(save_path, t_name)
+                        else:
+                            raw_path = save_path or history_folder_path or ""
+
+                    mapped_path = raw_path
+                    for rpm in remote_mappings:
+                        rpm_host = str(rpm.get("host") or "").strip()
+                        rpm_remote = str(rpm.get("remotePath") or "").rstrip("/")
+                        rpm_local = str(rpm.get("localPath") or "").rstrip("/")
+                        if rpm_remote and rpm_local and (not rpm_host or rpm_host == host):
+                            if mapped_path == rpm_remote or mapped_path.startswith(rpm_remote + "/"):
+                                mapped_path = rpm_local + mapped_path[len(rpm_remote):]
+                                break
+
+                    return {
+                        "completed": is_completed,
+                        "in_client": True,
+                        "download_id": str(matched_torrent.get("hash") or "").upper(),
+                        "folder_path": mapped_path,
+                        "torrent_name": str(matched_torrent.get("name") or rel_title),
+                        "state": state,
+                        "progress": progress,
+                        "source": "qbittorrent",
+                    }
+
+            # Step C: Fallback via Sonarr history droppedPath + manualimport folder scan
+            if history_folder_path:
+                folder_items = await self.get_manual_import_items(history_folder_path, download_id=None)
+                if folder_items:
+                    return {
+                        "completed": True,
+                        "in_client": True,
+                        "download_id": candidate_hashes[0] if candidate_hashes else "",
+                        "folder_path": history_folder_path,
+                        "torrent_name": Path(history_folder_path).name,
+                        "state": "completed_on_disk",
+                        "progress": 1.0,
+                        "source": "sonarr_history",
+                    }
+        except Exception as e:
+            logger.debug(f"find_completed_existing_download failed safely for series {series_id}: {e}")
+
+        return None
+
+    async def reimport_existing_season_pack(
+        self,
+        series: Dict[str, Any],
+        season_num: int,
+        season_eps: List[Dict[str, Any]],
+        folder_path: str,
+        release_title: str,
+        ai_provider: Optional[BaseAIProvider] = None,
+        dry_run: Optional[bool] = None,
+    ) -> Tuple[bool, int, str, str, float]:
+        """
+        Scan an already-completed season pack folder on disk and import only missing monitored episodes
+        via Stage 2 AI (or strict deterministic mapping), using importMode='copy' to preserve seeding.
+        Returns (import_ok, imported_count, decider_model, reasoning, confidence).
+        """
+        is_dry = self.dry_run if dry_run is None else dry_run
+        series_id = int(series.get("id"))
+        series_title = series.get("title") or f"Series #{series_id}"
+
+        missing_eps_by_num: Dict[int, Dict[str, Any]] = {
+            int(e["episodeNumber"]): e
+            for e in season_eps
+            if e.get("monitored", True) and not e.get("hasFile", False) and e.get("episodeNumber") is not None
+        }
+        missing_ep_ids: Set[int] = {int(e["id"]) for e in missing_eps_by_num.values() if e.get("id")}
+        existing_ep_nums: Set[int] = {
+            int(e["episodeNumber"])
+            for e in season_eps
+            if e.get("hasFile", False) and e.get("episodeNumber") is not None
+        }
+
+        if not missing_ep_ids:
+            return (False, 0, "Sonarr (Re-import)", "No missing monitored episodes remain in this season.", 1.0)
+
+        manual_items = await self.get_manual_import_items(folder_path, download_id=None)
+        if not manual_items:
+            return (
+                False,
+                0,
+                "Sonarr (Re-import)",
+                f"No importable media files found in existing download folder '{folder_path}'.",
+                0.0,
+            )
+
+        # Pre-filter out files that unambiguously map ONLY to already-on-disk episodes
+        candidate_items: List[Dict[str, Any]] = []
+        for m in manual_items:
+            f_name = m.get("name") or Path(m.get("path", "")).name
+            m_eps = m.get("episodes") or []
+            if m_eps:
+                if any(int(e.get("id")) in missing_ep_ids for e in m_eps if e.get("id") is not None):
+                    candidate_items.append(m)
+                continue
+
+            se_matches = re.findall(r"(?i)S(\d{1,2})E(\d{1,3})", f_name)
+            if se_matches and all(int(s) == season_num for s, _ in se_matches):
+                parsed_nums = [int(ep) for _, ep in se_matches]
+                if not any(n in missing_eps_by_num for n in parsed_nums) and all(n in existing_ep_nums for n in parsed_nums):
+                    continue
+            candidate_items.append(m)
+
+        if not candidate_items:
+            candidate_items = list(manual_items)
+        candidate_items.sort(key=self._manual_item_sort_key)
+
+        files_to_import: List[Dict[str, Any]] = []
+        decider_model = "Sonarr (Re-import)"
+        reasoning = ""
+        confidence = 1.0
+
+        if ai_provider:
+            raw_ep_files = await self.get_episode_files(series_id)
+            ep_file_map = {ef.get("id"): ef for ef in raw_ep_files if ef.get("id")}
+            existing_disk_files = []
+            for ep in season_eps:
+                ef_id = ep.get("episodeFileId")
+                if ep.get("hasFile") and ef_id in ep_file_map:
+                    ef = ep_file_map[ef_id]
+                    existing_disk_files.append({
+                        "season": ep.get("seasonNumber"),
+                        "episode": ep.get("episodeNumber"),
+                        "quality": (ef.get("quality") or {}).get("quality", {}).get("name"),
+                        "customFormatScore": ef.get("customFormatScore"),
+                        "size": ef.get("size"),
+                    })
+
+            stage2 = await ai_provider.evaluate_import_decision(
+                media_type="series",
+                release_title=release_title,
+                folder_name=Path(folder_path).name or release_title,
+                queue_messages=[f"Backfill re-import for missing episodes: {sorted(missing_eps_by_num.keys())}"],
+                candidate_media={
+                    "id": series_id,
+                    "title": series_title,
+                    "year": series.get("year"),
+                    "aliases": [a.get("title") for a in (series.get("alternateTitles") or [])],
+                },
+                library_candidates=None,
+                manual_import_files=[
+                    {
+                        "path": m.get("path"),
+                        "name": m.get("name") or Path(m.get("path", "")).name,
+                        "size": m.get("size"),
+                        "quality": (m.get("quality") or {}).get("quality", {}).get("name"),
+                        "customFormatScore": m.get("customFormatScore"),
+                        "languages": [l.get("name") for l in m.get("languages", []) if isinstance(l, dict)],
+                        "episodes": [
+                            {"id": e.get("id"), "season": e.get("seasonNumber"), "episode": e.get("episodeNumber")}
+                            for e in (m.get("episodes") or [])
+                        ],
+                        "rejections": [
+                            (r.get("reason", "") if isinstance(r, dict) else str(r))
+                            for r in (m.get("rejections") or [])
+                        ],
+                    }
+                    for m in candidate_items
+                ],
+                existing_disk_files=existing_disk_files,
+                known_episodes=[
+                    {
+                        "id": e.get("id"),
+                        "season": e.get("seasonNumber"),
+                        "episode": e.get("episodeNumber"),
+                        "title": e.get("title"),
+                        "hasFile": e.get("hasFile", False),
+                    }
+                    for e in season_eps
+                ],
+                raw_disk_files=[m.get("name") or Path(m.get("path", "")).name for m in candidate_items],
+            )
+            decider_model = stage2.model_name or ai_provider.name
+            reasoning = stage2.reasoning
+            confidence = stage2.confidence
+            if stage2.decision != "import" or stage2.confidence < self.min_confidence:
+                return (False, 0, decider_model, reasoning or "AI did not approve re-import.", confidence)
+
+            m_by_path = {m.get("path"): m for m in candidate_items if m.get("path")}
+            m_by_name = {(m.get("name") or Path(m.get("path", "")).name): m for m in candidate_items}
+
+            for app_file in stage2.files_to_import:
+                m_file = m_by_path.get(app_file.path) or m_by_name.get(Path(app_file.path).name)
+                if not m_file:
+                    continue
+                curr_eps = m_file.get("episodes") or []
+                if curr_eps:
+                    ep_ids = [int(ep.get("id")) for ep in curr_eps if ep.get("id") and int(ep.get("id")) in missing_ep_ids]
+                else:
+                    s_num = app_file.season_number if app_file.season_number is not None else season_num
+                    ep_ids = [
+                        int(missing_eps_by_num[ep_n]["id"])
+                        for ep_n in app_file.episode_numbers
+                        if s_num == season_num and ep_n in missing_eps_by_num and missing_eps_by_num[ep_n].get("id")
+                    ]
+                if not ep_ids:
+                    continue
+                files_to_import.append({
+                    "path": m_file.get("path"),
+                    "seriesId": series_id,
+                    "episodeIds": ep_ids,
+                    "quality": resolve_import_quality(m_file.get("quality"), None),
+                    "languages": m_file.get("languages", []),
+                    "releaseGroup": m_file.get("releaseGroup"),
+                })
+        else:
+            for m_file in candidate_items:
+                curr_eps = m_file.get("episodes") or []
+                if curr_eps:
+                    ep_ids = [int(ep.get("id")) for ep in curr_eps if ep.get("id") and int(ep.get("id")) in missing_ep_ids]
+                else:
+                    f_name = m_file.get("name") or Path(m_file.get("path", "")).name
+                    se_matches = re.findall(r"(?i)S(\d{1,2})E(\d{1,3})", f_name)
+                    ep_ids = [
+                        int(missing_eps_by_num[int(ep_s)]["id"])
+                        for s_s, ep_s in se_matches
+                        if int(s_s) == season_num and int(ep_s) in missing_eps_by_num and missing_eps_by_num[int(ep_s)].get("id")
+                    ]
+                if not ep_ids:
+                    continue
+                files_to_import.append({
+                    "path": m_file.get("path"),
+                    "seriesId": series_id,
+                    "episodeIds": ep_ids,
+                    "quality": resolve_import_quality(m_file.get("quality"), None),
+                    "languages": m_file.get("languages", []),
+                    "releaseGroup": m_file.get("releaseGroup"),
+                })
+            reasoning = f"Deterministically matched {len(files_to_import)} missing episode file(s) from '{folder_path}'."
+
+        if not files_to_import:
+            return (
+                False,
+                0,
+                decider_model,
+                f"Completed torrent at '{folder_path}' contained 0 unimported files matching missing episodes ({sorted(missing_eps_by_num.keys())}).",
+                confidence,
+            )
+
+        import_ok = await self.trigger_manual_import(
+            files_to_import,
+            dry_run=is_dry,
+            category_tag="season_backfill",
+            import_mode="copy",
+        )
+        return (import_ok, len(files_to_import), decider_model, reasoning, confidence)
 
     @staticmethod
     def classify_season_pack_release(release: Dict[str, Any], season_number: int) -> str:
@@ -1700,7 +2169,25 @@ class SonarrClient:
         seasons_searched = 0
         packs_grabbed = 0
 
-        for series in all_series:
+        def _is_backfill_retry_requested(key: str) -> bool:
+            rec = metrics.get_latest_item_record([key])
+            return bool(rec and rec.get("retry_requested"))
+
+        prioritized_series = sorted(
+            enumerate(all_series),
+            key=lambda idx_s: (
+                not any(
+                    _is_backfill_retry_requested(
+                        f"backfill:sonarr:{idx_s[1].get('id')}:s{int(sn.get('seasonNumber')):02d}"
+                    )
+                    for sn in (idx_s[1].get("seasons") or [])
+                    if sn.get("seasonNumber") is not None and idx_s[1].get("id")
+                ),
+                idx_s[0],
+            ),
+        )
+
+        for _, series in prioritized_series:
             if seasons_searched >= max_seasons:
                 break
             if not series.get("monitored", True):
@@ -1728,7 +2215,10 @@ class SonarrClient:
                     continue
                 eps_by_season.setdefault(int(s_num), []).append(ep)
 
-            sorted_seasons = sorted(eps_by_season.keys())
+            sorted_seasons = sorted(
+                eps_by_season.keys(),
+                key=lambda sn: (not _is_backfill_retry_requested(f"backfill:sonarr:{series_id}:s{sn:02d}"), sn),
+            )
             max_season_num = max(sorted_seasons) if sorted_seasons else 0
             series_status = series.get("status") or ""
 
@@ -1757,9 +2247,10 @@ class SonarrClient:
                     continue
 
                 backfill_key = f"backfill:sonarr:{series_id}:s{season_num:02d}"
-                if metrics.is_item_attempted_within_days([backfill_key], days=cooldown_days):
+                is_retry_req = _is_backfill_retry_requested(backfill_key)
+                if not is_retry_req and metrics.is_item_attempted_within_days([backfill_key], days=cooldown_days):
                     continue
-                if not metrics.db and backfill_key in self._attempted_backfill_keys:
+                if not is_retry_req and not metrics.db and backfill_key in self._attempted_backfill_keys:
                     continue
 
                 if seasons_searched > 0:
@@ -1852,38 +2343,112 @@ class SonarrClient:
 
                 if winning_pack:
                     pack_title = winning_pack.get("title") or season_label
-                    missing_ep_ids = [
-                        e.get("id")
-                        for e in season_eps
-                        if e.get("monitored", True) and not e.get("hasFile", False) and e.get("id")
-                    ]
-                    grab_ok = await self.grab_release(
-                        guid=str(winning_pack.get("guid")),
-                        indexer_id=int(winning_pack.get("indexerId", 0)),
-                        dry_run=is_dry_run,
-                        title=pack_title,
-                        series_id=series_id,
-                        episode_ids=missing_ep_ids,
-                        release=winning_pack,
-                    )
-                    status_str = "dry_run" if is_dry_run else ("imported" if grab_ok else "failed")
-                    metrics.record_processed_item(
-                        app="Sonarr",
-                        title=season_label,
-                        category="season_backfill",
-                        status=status_str,
-                        confidence=match_confidence,
-                        model=decider_model,
-                        reasoning=match_reasoning,
-                        details=f"{'Would grab' if is_dry_run else 'Grabbed'} season pack: {pack_title} ({missing_cnt} missing ep(s))",
-                        item_keys=[backfill_key],
-                        trigger_source="season_backfill",
-                        release_source="AImportarr Backfill",
-                        indexer=winning_pack.get("indexer") if winning_pack else None,
-                        queue_messages=f"Missing {missing_cnt} episode(s)",
-                    )
-                    if grab_ok:
-                        packs_grabbed += 1
+                    existing_dl = await self.find_completed_existing_download(int(series_id), winning_pack)
+                    if existing_dl and existing_dl.get("completed"):
+                        logger.info(
+                            f"  📦 Season pack '{pack_title}' is already completed at '{existing_dl['folder_path']}'. "
+                            f"Re-importing {missing_cnt} missing episode(s) using copy mode..."
+                        )
+                        reimport_ok, imported_cnt, reimp_model, reimp_reason, reimp_conf = await self.reimport_existing_season_pack(
+                            series=series,
+                            season_num=season_num,
+                            season_eps=season_eps,
+                            folder_path=existing_dl["folder_path"],
+                            release_title=pack_title,
+                            ai_provider=ai_provider,
+                            dry_run=is_dry_run,
+                        )
+                        reimp_status = "dry_run" if is_dry_run else ("imported" if reimport_ok else "failed")
+                        reimp_details = (
+                            f"{'Would re-import' if is_dry_run else 'Re-imported'} {imported_cnt} missing episode(s) from already-completed torrent: {pack_title}"
+                            if (reimport_ok or is_dry_run)
+                            else f"Failed to re-import missing episodes from already-completed torrent: {pack_title}"
+                        )
+                        metrics.record_processed_item(
+                            app="Sonarr",
+                            title=season_label,
+                            category="season_backfill",
+                            status=reimp_status,
+                            confidence=reimp_conf,
+                            model=reimp_model,
+                            reasoning=f"Torrent already completed at '{existing_dl['folder_path']}' ({existing_dl['source']}). {reimp_reason}",
+                            details=reimp_details,
+                            item_keys=[backfill_key],
+                            trigger_source="season_backfill",
+                            release_source="AImportarr Backfill",
+                            indexer=winning_pack.get("indexer") if winning_pack else None,
+                            queue_messages=f"Missing {missing_cnt} episode(s)",
+                        )
+                        if reimport_ok:
+                            packs_grabbed += 1
+                    elif existing_dl and existing_dl.get("in_client"):
+                        dl_state = existing_dl.get("state") or "downloading"
+                        dl_prog = float(existing_dl.get("progress") or 0.0)
+                        logger.info(
+                            f"  ⏳ Season pack '{pack_title}' is already in qBittorrent ({dl_state}, {dl_prog:.0%}); skipping duplicate grab."
+                        )
+                        metrics.record_processed_item(
+                            app="Sonarr",
+                            title=season_label,
+                            category="season_backfill",
+                            status="skipped",
+                            confidence=match_confidence,
+                            model=decider_model,
+                            reasoning=f"Skipped duplicate grab for '{pack_title}': torrent is already active in qBittorrent ({dl_state}, {dl_prog:.0%}).",
+                            details=f"Torrent already in qBittorrent ({dl_state}, {dl_prog:.0%}); waiting for completion",
+                            item_keys=[backfill_key],
+                            trigger_source="season_backfill",
+                            release_source="AImportarr Backfill",
+                            indexer=winning_pack.get("indexer") if winning_pack else None,
+                            queue_messages=f"Missing {missing_cnt} episode(s)",
+                        )
+                    else:
+                        missing_ep_ids = [
+                            e.get("id")
+                            for e in season_eps
+                            if e.get("monitored", True) and not e.get("hasFile", False) and e.get("id")
+                        ]
+                        grab_ok = await self.grab_release(
+                            guid=str(winning_pack.get("guid")),
+                            indexer_id=int(winning_pack.get("indexerId", 0)),
+                            dry_run=is_dry_run,
+                            title=pack_title,
+                            series_id=series_id,
+                            episode_ids=missing_ep_ids,
+                            release=winning_pack,
+                        )
+                        status_str = "dry_run" if is_dry_run else ("imported" if grab_ok else "failed")
+                        if is_dry_run:
+                            pack_details = f"Would grab season pack: {pack_title} ({missing_cnt} missing ep(s))"
+                            pack_reasoning = match_reasoning
+                        elif grab_ok:
+                            pack_details = f"Grabbed season pack: {pack_title} ({missing_cnt} missing ep(s))"
+                            pack_reasoning = match_reasoning
+                        else:
+                            err_note = f" ({self._last_grab_error})" if self._last_grab_error else ""
+                            pack_details = f"Failed to grab season pack: {pack_title}{err_note}"
+                            pack_reasoning = (
+                                f"{match_reasoning} Grab failed: {self._last_grab_error}".strip()
+                                if self._last_grab_error
+                                else match_reasoning
+                            )
+                        metrics.record_processed_item(
+                            app="Sonarr",
+                            title=season_label,
+                            category="season_backfill",
+                            status=status_str,
+                            confidence=match_confidence,
+                            model=decider_model,
+                            reasoning=pack_reasoning,
+                            details=pack_details,
+                            item_keys=[backfill_key],
+                            trigger_source="season_backfill",
+                            release_source="AImportarr Backfill",
+                            indexer=winning_pack.get("indexer") if winning_pack else None,
+                            queue_messages=f"Missing {missing_cnt} episode(s)",
+                        )
+                        if grab_ok:
+                            packs_grabbed += 1
                 else:
                     no_pack_reason = match_reasoning or (
                         f"Searched {len(releases)} release(s) for {season_label} ({missing_cnt} missing, {existing_cnt} on disk); "
@@ -2419,7 +2984,20 @@ class SonarrClient:
                     if cov_ep and cov_ep.get("id"):
                         queued_episode_ids.add(int(cov_ep["id"]))
 
-                    cov_details = f"{'Would grab' if is_dry_run else 'Grabbed'} episode release: {rel_title}"
+                    if is_dry_run:
+                        cov_details = f"Would grab episode release: {rel_title}"
+                        cov_reasoning = match_reasoning
+                    elif grab_ok:
+                        cov_details = f"Grabbed episode release: {rel_title}"
+                        cov_reasoning = match_reasoning
+                    else:
+                        err_note = f" ({self._last_grab_error})" if self._last_grab_error else ""
+                        cov_details = f"Failed to grab episode release: {rel_title}{err_note}"
+                        cov_reasoning = (
+                            f"{match_reasoning} Grab failed: {self._last_grab_error}".strip()
+                            if self._last_grab_error
+                            else match_reasoning
+                        )
                     if len(covered_ints) > 1:
                         cov_details += f" (multi-episode covers E{cov_num:02d})"
 
@@ -2430,7 +3008,7 @@ class SonarrClient:
                         status=status_str,
                         confidence=match_confidence,
                         model=decider_model,
-                        reasoning=match_reasoning,
+                        reasoning=cov_reasoning,
                         details=cov_details,
                         item_keys=[cov_key],
                         trigger_source="episode_retry",

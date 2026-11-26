@@ -58,6 +58,7 @@ class RadarrClient:
         self._attempted_items: set = set()
         self._attempted_movie_retry_keys: set = set()
         self._grab_provenance_cache: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        self._last_grab_error: str = ""
         self.headers = {
             "X-Api-Key": self.api_key,
             "Content-Type": "application/json",
@@ -1232,6 +1233,7 @@ class RadarrClient:
         release: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Force-grab a specific release via POST /api/v3/release."""
+        self._last_grab_error = ""
         if not guid or indexer_id is None or not movie_id:
             return False
 
@@ -1269,6 +1271,7 @@ class RadarrClient:
                 logger.info(f"  ✔ Force-grabbed release '{title}' (Indexer: {indexer_id}, MovieId: {movie_id})")
                 return True
             else:
+                self._last_grab_error = (resp.text or f"HTTP {resp.status_code}")[:200]
                 logger.warning(
                     f"  ⚠️ Force-grab failed for release '{title}' (HTTP {resp.status_code}): {resp.text}"
                 )
@@ -1549,7 +1552,25 @@ class RadarrClient:
                         confidence=conf,
                         model=decider_model,
                         reasoning=reason,
-                        details=f"Grabbed release: {winning_rel.get('title')}",
+                        details=f"{'Would grab' if is_dry_run else 'Grabbed'} release: {winning_rel.get('title')}",
+                        item_keys=[retry_key],
+                        trigger_source="movie_search",
+                        release_source="AImportarr Movie Search",
+                        indexer=winning_rel.get("indexer") if winning_rel else None,
+                        queue_messages=f"Missing movie ({movie_label})",
+                    )
+                    self._attempted_movie_retry_keys.add(retry_key)
+                else:
+                    err_note = f" ({self._last_grab_error})" if self._last_grab_error else ""
+                    metrics.record_processed_item(
+                        app="Radarr",
+                        title=movie_label,
+                        category="missing_movie",
+                        status="failed",
+                        confidence=conf,
+                        model=decider_model,
+                        reasoning=f"{reason} Grab failed: {self._last_grab_error}".strip() if self._last_grab_error else reason,
+                        details=f"Failed to grab release: {winning_rel.get('title')}{err_note}",
                         item_keys=[retry_key],
                         trigger_source="movie_search",
                         release_source="AImportarr Movie Search",
