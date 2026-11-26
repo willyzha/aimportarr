@@ -246,6 +246,16 @@ class MetricsTracker:
                 return self.db.cancel_item_retry(item_id)
             return matched_in_mem
 
+    def get_item_by_id(self, item_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a single processed item record by ID from SQLite or in-memory history."""
+        with self._lock:
+            if self.db:
+                return self.db.get_item_by_id(item_id)
+            for item in self.processed_history:
+                if item.get("id") == item_id:
+                    return dict(item)
+            return None
+
     def mark_all_rejected_for_retry(self) -> int:
         """Flag all retryable items (skipped, failed, or dry_run) still in the queue for retry."""
         with self._lock:

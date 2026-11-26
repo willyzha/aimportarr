@@ -551,6 +551,16 @@ class DatabaseManager:
                     logger.info(f"Cancelled retry for processed item #{item_id}.")
                 return success
 
+    def get_item_by_id(self, item_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a single processed_items row by ID."""
+        with self._lock:
+            conn = self._get_connection()
+            row = conn.execute(
+                "SELECT * FROM processed_items WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def record_token_usage(
         self,
         operation: str,

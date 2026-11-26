@@ -524,13 +524,23 @@ async def main():
             return
         logger.debug(f"Immediate queue scan requested (source: {source})")
         loop.call_soon_threadsafe(scan_event.set)
-        if source.startswith("retry"):
+        if source == "retry_all":
             if config.sonarr.season_pack_backfill.enabled:
                 loop.call_soon_threadsafe(backfill_event.set)
             if config.sonarr.missing_episode_retry.enabled:
                 loop.call_soon_threadsafe(episode_retry_event.set)
             if config.radarr.missing_movie_search.enabled:
                 loop.call_soon_threadsafe(movie_search_event.set)
+        elif source.startswith("retry:"):
+            if "season_backfill" in source:
+                if config.sonarr.season_pack_backfill.enabled:
+                    loop.call_soon_threadsafe(backfill_event.set)
+            elif "episode_retry" in source:
+                if config.sonarr.missing_episode_retry.enabled:
+                    loop.call_soon_threadsafe(episode_retry_event.set)
+            elif "movie_search" in source or "missing_movie" in source:
+                if config.radarr.missing_movie_search.enabled:
+                    loop.call_soon_threadsafe(movie_search_event.set)
 
     def on_config_updated(updated_config: AppConfig):
         logger.info("Hot-reloading runtime clients from updated Web UI configuration...")

@@ -1166,6 +1166,15 @@ class ContainerSmokeTests(unittest.TestCase):
                 mem_auto = mem_tracker.get_processed_history(page=1, filter_trigger="automated")
                 self.assertEqual(mem_auto["total"], 1)
                 self.assertEqual(mem_auto["items"][0]["title"], "Mem.Item.A")
+
+                # Verify get_item_by_id on both DatabaseManager and MetricsTracker
+                rec_db = db.get_item_by_id(all_res["items"][0]["id"])
+                self.assertIsNotNone(rec_db)
+                self.assertEqual(rec_db["title"], all_res["items"][0]["title"])
+                self.assertIsNone(db.get_item_by_id(999999))
+                first_mem_id = mem_auto["items"][0]["id"]
+                self.assertEqual(mem_tracker.get_item_by_id(first_mem_id)["title"], "Mem.Item.A")
+                self.assertIsNone(mem_tracker.get_item_by_id(999999))
             finally:
                 db.close()
 

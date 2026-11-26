@@ -1217,7 +1217,7 @@ class RadarrClient:
         """Query Radarr's Interactive Search endpoint for all releases of a specific movie."""
         url = f"{self.base_url}/api/v3/release"
         params = {"movieId": movie_id}
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             resp = await client.get(url, headers=self.headers, params=params)
             resp.raise_for_status()
             data = resp.json()

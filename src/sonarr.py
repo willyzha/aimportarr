@@ -1474,7 +1474,7 @@ class SonarrClient:
         """Query Sonarr's Interactive Search endpoint for all releases of a specific series season."""
         url = f"{self.base_url}/api/v3/release"
         params = {"seriesId": series_id, "seasonNumber": season_number}
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             resp = await client.get(url, headers=self.headers, params=params)
             resp.raise_for_status()
             data = resp.json()
@@ -1791,6 +1791,78 @@ class SonarrClient:
                     }
         except Exception as e:
             logger.debug(f"find_completed_existing_download failed safely for series {series_id}: {e}")
+
+        return None
+
+    async def find_completed_existing_season_download(
+        self, series_id: int, season_num: int, season_eps: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Check Sonarr series grab history for a previously grabbed season pack touching this season,
+        and verify via qBittorrent / download folder whether that torrent is already completed on disk.
+        """
+        try:
+            history = await self.get_series_history(series_id)
+            if not history:
+                return None
+
+            season_ep_ids = {int(e["id"]) for e in season_eps if e.get("id") is not None}
+            grabbed_by_dl: Dict[str, Dict[str, Any]] = {}
+            for rec in history:
+                if rec.get("eventType") != "grabbed":
+                    continue
+                dl_id = str(rec.get("downloadId") or "").strip().upper()
+                if not dl_id:
+                    continue
+                data = rec.get("data") or {}
+                raw_size = data.get("size") or 0
+                info = grabbed_by_dl.setdefault(
+                    dl_id,
+                    {
+                        "dl_id": dl_id,
+                        "title": str(rec.get("sourceTitle") or ""),
+                        "guid": str(data.get("guid") or ""),
+                        "infoUrl": str(data.get("nzbInfoUrl") or ""),
+                        "indexer": str(data.get("indexer") or rec.get("indexer") or ""),
+                        "size": int(raw_size) if str(raw_size).isdigit() else 0,
+                        "releaseType": str(data.get("releaseType") or ""),
+                        "season_ep_ids": set(),
+                        "latest_date": str(rec.get("date") or ""),
+                    },
+                )
+                rec_date = str(rec.get("date") or "")
+                if rec_date > info["latest_date"]:
+                    info["latest_date"] = rec_date
+                ep_id = rec.get("episodeId")
+                if ep_id is not None and int(ep_id) in season_ep_ids:
+                    info["season_ep_ids"].add(int(ep_id))
+
+            candidates = [
+                info
+                for info in grabbed_by_dl.values()
+                if (info["releaseType"].lower() == "seasonpack" and len(info["season_ep_ids"]) >= 1)
+                or len(info["season_ep_ids"]) >= 2
+            ]
+            candidates.sort(key=lambda c: c["latest_date"], reverse=True)
+
+            for cand in candidates:
+                existing = await self.find_completed_existing_download(
+                    series_id,
+                    {
+                        "infoHash": cand["dl_id"],
+                        "title": cand["title"],
+                        "guid": cand["guid"],
+                        "infoUrl": cand["infoUrl"],
+                        "size": cand["size"],
+                        "indexer": cand["indexer"] or None,
+                    },
+                )
+                if existing and existing.get("completed") and existing.get("folder_path"):
+                    existing["release_title"] = cand["title"] or existing.get("torrent_name")
+                    existing["indexer"] = cand["indexer"] or None
+                    return existing
+        except Exception as e:
+            logger.debug(f"find_completed_existing_season_download failed safely for series {series_id} S{season_num:02d}: {e}")
 
         return None
 
@@ -2267,10 +2339,74 @@ class SonarrClient:
                     f"  🔎 Searching Season Packs for '{season_label}' ({missing_cnt} missing, {existing_cnt} on disk)..."
                 )
 
+                pre_existing = await self.find_completed_existing_season_download(
+                    int(series_id), season_num, season_eps
+                )
+                if pre_existing and pre_existing.get("completed"):
+                    pre_title = pre_existing.get("release_title") or pre_existing.get("torrent_name") or season_label
+                    logger.info(
+                        f"  📦 Previously grabbed season pack '{pre_title}' is already completed at '{pre_existing['folder_path']}'. "
+                        f"Attempting re-import for {missing_cnt} missing episode(s) before querying indexers..."
+                    )
+                    reimport_ok, imported_cnt, reimp_model, reimp_reason, reimp_conf = await self.reimport_existing_season_pack(
+                        series=series,
+                        season_num=season_num,
+                        season_eps=season_eps,
+                        folder_path=pre_existing["folder_path"],
+                        release_title=pre_title,
+                        ai_provider=ai_provider,
+                        dry_run=is_dry_run,
+                    )
+                    if reimport_ok and imported_cnt > 0:
+                        self._attempted_backfill_keys.add(backfill_key)
+                        reimp_status = "dry_run" if is_dry_run else "imported"
+                        reimp_details = (
+                            f"{'Would re-import' if is_dry_run else 'Re-imported'} {imported_cnt} missing episode(s) "
+                            f"from already-completed torrent: {pre_title}"
+                        )
+                        metrics.record_processed_item(
+                            app="Sonarr",
+                            title=season_label,
+                            category="season_backfill",
+                            status=reimp_status,
+                            confidence=reimp_conf,
+                            model=reimp_model,
+                            reasoning=f"Torrent already completed at '{pre_existing['folder_path']}' ({pre_existing['source']}). {reimp_reason}",
+                            details=reimp_details,
+                            item_keys=[backfill_key],
+                            trigger_source="season_backfill",
+                            release_source="AImportarr Backfill",
+                            indexer=pre_existing.get("indexer"),
+                            queue_messages=f"Missing {missing_cnt} episode(s)",
+                        )
+                        packs_grabbed += 1
+                        continue
+                    logger.info(
+                        f"  ℹ️ Already-completed torrent '{pre_title}' could not re-import missing episodes ({reimp_reason}); "
+                        f"proceeding to interactive indexer search..."
+                    )
+
                 try:
                     releases = await self.get_season_releases(series_id, season_num)
                 except Exception as e:
-                    logger.warning(f"  ⚠️ Interactive search failed for '{season_label}': {e}")
+                    err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                    logger.warning(f"  ⚠️ Interactive search failed for '{season_label}': {err_detail}")
+                    self._attempted_backfill_keys.add(backfill_key)
+                    metrics.record_processed_item(
+                        app="Sonarr",
+                        title=season_label,
+                        category="season_backfill",
+                        status="failed",
+                        confidence=None,
+                        model="Sonarr (Season Backfill)",
+                        reasoning=f"Interactive search for '{season_label}' failed before releases could be evaluated: {err_detail}",
+                        details=f"Interactive search failed ({err_detail})",
+                        item_keys=[backfill_key],
+                        trigger_source="season_backfill",
+                        release_source="AImportarr Backfill",
+                        indexer=None,
+                        queue_messages=f"Missing {missing_cnt} episode(s)",
+                    )
                     continue
 
                 tier1_packs: List[Dict[str, Any]] = []
@@ -2505,7 +2641,7 @@ class SonarrClient:
         """Query Sonarr's Interactive Search endpoint for all releases of a specific episode."""
         url = f"{self.base_url}/api/v3/release"
         params = {"episodeId": episode_id}
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             resp = await client.get(url, headers=self.headers, params=params)
             resp.raise_for_status()
             data = resp.json()

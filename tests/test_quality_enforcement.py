@@ -2502,6 +2502,144 @@ class QualityEnforcementTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Download client failed to add torrent", recorded[0]["details"])
             self.assertNotIn("Grabbed season pack", recorded[0]["details"])
 
+    async def test_season_backfill_presearch_reimports_completed_pack_without_indexer_query(self):
+        """Verify Season Backfill checks Sonarr grab history + qBittorrent BEFORE querying indexers and re-imports missing episodes."""
+        series_list = [
+            {
+                "id": 361,
+                "title": "A Moment But Forever",
+                "year": 2025,
+                "monitored": True,
+                "status": "ended",
+                "seasons": [{"seasonNumber": 1, "monitored": True}],
+            }
+        ]
+        eps = [
+            {
+                "id": 2400 + ep,
+                "seasonNumber": 1,
+                "episodeNumber": ep,
+                "title": f"Ep {ep}",
+                "monitored": True,
+                "hasFile": ep <= 2,
+                "airDateUtc": "2025-04-01T00:00:00Z",
+            }
+            for ep in range(1, 5)
+        ]
+        # Sonarr history shows a SeasonPack grab (with multiple eps) for this series/season
+        history = [
+            {
+                "eventType": "grabbed",
+                "episodeId": 2401,
+                "downloadId": "HASH361",
+                "sourceTitle": "A.Moment.But.Forever.S01.1080p-MrHulk",
+                "date": "2026-11-11T02:21:17Z",
+                "data": {"guid": "guid-361", "indexer": "AvistaZ (Prowlarr)", "releaseType": "SeasonPack"},
+            },
+            {
+                "eventType": "grabbed",
+                "episodeId": 2403,
+                "downloadId": "HASH361",
+                "sourceTitle": "A.Moment.But.Forever.S01.1080p-MrHulk",
+                "date": "2026-11-11T02:21:17Z",
+                "data": {"guid": "guid-361", "indexer": "AvistaZ (Prowlarr)", "releaseType": "SeasonPack"},
+            },
+        ]
+        manual_files = [
+            {
+                "path": f"/data/downloads/Moment.S01/Moment.S01E{ep:02d}.mkv",
+                "name": f"Moment.S01E{ep:02d}.mkv",
+                "size": 700_000_000,
+                "episodes": [],
+                "rejections": ["Unknown Series"],
+            }
+            for ep in range(1, 5)
+        ]
+        self.mock_ai.evaluate_import_decision = AsyncMock(
+            return_value=Stage2DecisionResult(
+                decision="import",
+                matched_media_id=361,
+                files_to_import=[
+                    ApprovedFileItem(path="/data/downloads/Moment.S01/Moment.S01E03.mkv", season_number=1, episode_numbers=[3]),
+                    ApprovedFileItem(path="/data/downloads/Moment.S01/Moment.S01E04.mkv", season_number=1, episode_numbers=[4]),
+                ],
+                category_tag="season_backfill",
+                confidence=0.97,
+                reasoning="Matched missing E03-E04",
+                model_name="Gemini",
+            )
+        )
+
+        recorded = []
+        with patch("src.sonarr.metrics.is_item_attempted_within_days", return_value=False), \
+             patch("src.sonarr.metrics.record_processed_item", side_effect=lambda **kw: recorded.append(kw)), \
+             patch.object(self.sonarr, "get_all_series", new_callable=AsyncMock, return_value=series_list), \
+             patch.object(self.sonarr, "get_queue", new_callable=AsyncMock, return_value=[]), \
+             patch.object(self.sonarr, "get_series_episodes", new_callable=AsyncMock, return_value=eps), \
+             patch.object(self.sonarr, "get_series_history", new_callable=AsyncMock, return_value=history), \
+             patch.object(self.sonarr, "get_episode_files", new_callable=AsyncMock, return_value=[]), \
+             patch.object(
+                 self.sonarr,
+                 "find_completed_existing_download",
+                 new_callable=AsyncMock,
+                 return_value={
+                     "completed": True,
+                     "in_client": True,
+                     "download_id": "HASH361",
+                     "folder_path": "/data/downloads/Moment.S01",
+                     "torrent_name": "Moment.S01",
+                     "state": "stalledUP",
+                     "progress": 1.0,
+                     "source": "qbittorrent",
+                 },
+             ), \
+             patch.object(self.sonarr, "get_manual_import_items", new_callable=AsyncMock, return_value=manual_files), \
+             patch.object(self.sonarr, "trigger_manual_import", new_callable=AsyncMock, return_value=True) as mock_imp, \
+             patch.object(self.sonarr, "get_season_releases", new_callable=AsyncMock) as mock_search:
+
+            packs = await self.sonarr.run_season_pack_backfill(ai_provider=self.mock_ai)
+            self.assertEqual(packs, 1)
+            # Skipped interactive indexer search completely!
+            mock_search.assert_not_called()
+            mock_imp.assert_called_once()
+            self.assertEqual(len(mock_imp.call_args[0][0]), 2)
+            self.assertEqual(mock_imp.call_args[1]["import_mode"], "copy")
+            self.assertEqual(recorded[0]["status"], "imported")
+            self.assertIn("Re-imported 2 missing episode(s)", recorded[0]["details"])
+
+    async def test_season_backfill_records_failed_search_timeout_clearing_retry(self):
+        """Verify get_season_releases exception records a 'failed' item with backfill_key so UI Retry does not stay stuck Queued."""
+        series_list = [
+            {
+                "id": 77,
+                "title": "Slow Search Show",
+                "year": 2025,
+                "monitored": True,
+                "status": "ended",
+                "seasons": [{"seasonNumber": 1, "monitored": True}],
+            }
+        ]
+        eps = [
+            {"id": 771, "seasonNumber": 1, "episodeNumber": 1, "monitored": True, "hasFile": False, "airDateUtc": "2025-01-01T00:00:00Z"}
+        ]
+
+        recorded = []
+        with patch("src.sonarr.metrics.is_item_attempted_within_days", return_value=False), \
+             patch("src.sonarr.metrics.record_processed_item", side_effect=lambda **kw: recorded.append(kw)), \
+             patch.object(self.sonarr, "get_all_series", new_callable=AsyncMock, return_value=series_list), \
+             patch.object(self.sonarr, "get_queue", new_callable=AsyncMock, return_value=[]), \
+             patch.object(self.sonarr, "get_series_episodes", new_callable=AsyncMock, return_value=eps), \
+             patch.object(self.sonarr, "find_completed_existing_season_download", new_callable=AsyncMock, return_value=None), \
+             patch.object(self.sonarr, "get_season_releases", new_callable=AsyncMock, side_effect=RuntimeError("ReadTimeout after 180s")):
+
+            packs = await self.sonarr.run_season_pack_backfill(ai_provider=self.mock_ai)
+            self.assertEqual(packs, 0)
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0]["status"], "failed")
+            self.assertEqual(recorded[0]["item_keys"], ["backfill:sonarr:77:s01"])
+            self.assertIn("Interactive search failed", recorded[0]["details"])
+            self.assertIn("ReadTimeout after 180s", recorded[0]["details"])
+
 
 if __name__ == "__main__":
     unittest.main()

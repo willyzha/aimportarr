@@ -5845,7 +5845,16 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
                 success = self.metrics.mark_item_for_retry(item_id, allow_all=False)
                 if success:
                     if self.on_trigger_scan:
-                        self.on_trigger_scan(f"retry:{item_id}")
+                        item_rec = self.metrics.get_item_by_id(item_id) or {}
+                        trig_src = str(
+                            item_rec.get("trigger_source") or item_rec.get("category") or "queue"
+                        ).lower()
+                        src_label = (
+                            f"retry:{item_id}"
+                            if trig_src in ("", "queue")
+                            else f"retry:{trig_src}:{item_id}"
+                        )
+                        self.on_trigger_scan(src_label)
                     self._send_json({
                         "status": "ok",
                         "message": f"Item #{item_id} queued for immediate retry.",
