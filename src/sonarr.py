@@ -321,7 +321,7 @@ class SonarrClient:
                                         )
                                     ]
                                     if stuck_items:
-                                        episodes_monitored = await self.get_episodes(list(target_series_ids)[0]) if len(target_series_ids) == 1 else []
+                                        episodes_monitored = await self.get_series_episodes(list(target_series_ids)[0]) if len(target_series_ids) == 1 else []
                                         imported_eps = [
                                             e for e in episodes_monitored
                                             if e.get("id") in target_ep_ids and e.get("hasFile")

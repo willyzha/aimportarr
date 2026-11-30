@@ -152,6 +152,11 @@ flowchart TD
   - **Tier 2 (AI Evaluation)**: Evaluates candidate releases that were rejected by Radarr solely for "Unknown Movie" or title mismatch (common with Pinyin titles, international transliterations, roman numerals, or multi-part releases) via `evaluate_missing_movie`.
 - **Per-Movie Cooldown**: Each searched movie enters a cooldown (`movie_cooldown_days`, default: 7 days) to prevent repeated tracker hits if no acceptable releases are currently available (resettable in the Web UI via Retry).
 
+### 4. Stalled Public Torrent Cleaner (Optional)
+- **Zero-Config Client Discovery**: Automatically discovers enabled qBittorrent instances from Sonarr/Radarr (`/api/v3/downloadclient`), eliminating duplicate client credentials.
+- **Safety Guards & Tag Protection**: Evaluates downloading queue items whose torrent state matches `stalledDL` (and optionally `metaDL`/`forcedMetaDL` when `include_metadata_stuck: true`) past `max_stalled_hours` (default: `6.0` hours). Automatically skips private trackers (`ignore_private_trackers: true`), torrents carrying any case-insensitive tag in `ignore_tags` (default: `["private"]`), and items already importing/imported.
+- **Blocklist & Re-Search**: Removes dead public torrents from the *arr queue and qBittorrent (`removeFromClient=true`, `blocklist=true`, `skipRedownload=not trigger_research`), logging cleanup outcomes into Processed History without consuming AI tokens.
+
 ---
 
 ## Statuses, Filters, and Retry Lifecycle
@@ -209,6 +214,13 @@ All settings can be configured in `/config/config.yml` (see [`config.example.yml
 | `extraction.enabled` | `EXTRACTION_ENABLED` | `true` | Enable archive inspection & staging extraction. |
 | `extraction.delete_after_import` | `EXTRACTION_DELETE_AFTER_IMPORT` | `true` | Clean up extracted staging folder once imported. |
 | `extraction.staging_suffix` | `EXTRACTION_STAGING_SUFFIX` | `_extracted` | Suffix for temporary staging extraction directories. |
+| `stalled_cleaner.enabled` | `STALLED_CLEANER_ENABLED` | `false` | Opt-in: periodically remove, blocklist, and re-search public torrents stalled past `max_stalled_hours`. |
+| `stalled_cleaner.cron` | `STALLED_CLEANER_CRON` | `*/15 * * * *` | Cron schedule for the Stalled Public Torrent Cleaner (e.g. every 15 minutes). |
+| `stalled_cleaner.max_stalled_hours` | `STALLED_CLEANER_MAX_HOURS` | `6.0` | Minimum continuous stall duration in hours (minimum `0.25`) before cleaning a public torrent. |
+| `stalled_cleaner.include_metadata_stuck` | `STALLED_CLEANER_INCLUDE_METADATA` | `true` | Include torrents stuck downloading metadata (`metaDL` / `forcedMetaDL`) alongside `stalledDL`. |
+| `stalled_cleaner.ignore_tags` | `STALLED_CLEANER_IGNORE_TAGS` | `["private"]` | Case-insensitive qBittorrent tags to skip (comma-separated in env var). |
+| `stalled_cleaner.ignore_private_trackers` | `STALLED_CLEANER_IGNORE_PRIVATE` | `true` | Always skip torrents from private trackers (`is_private`). |
+| `stalled_cleaner.trigger_research` | `STALLED_CLEANER_TRIGGER_RESEARCH` | `true` | Trigger *arr automatic re-search after deleting and blocklisting a stalled torrent. |
 | `web.enabled` / `host` / `port` | `WEB_ENABLED`, `WEB_HOST`, `WEB_PORT` | `true` (`0.0.0.0:9890`) | Embedded Web UI and REST API server settings. |
 | `database.path` / `retention_days` | `DATABASE_PATH`, `DATABASE_RETENTION_DAYS` | `/config/aimportarr.db` (`30`d) | SQLite database path and history retention period. |
 
@@ -216,14 +228,15 @@ All settings can be configured in `/config/config.yml` (see [`config.example.yml
 
 ## Component Map
 
-- [`src/main.py`](../src/main.py): Async queue polling worker, backfill worker, ongoing episode retry scheduler, hot-reload callback handler, and startup initialization.
+- [`src/main.py`](../src/main.py): Async queue polling worker, automation cron/event loop (backfill, episode retry, movie search, stalled cleaner), hot-reload callback handler, and startup initialization.
 - [`src/config.py`](../src/config.py): Pydantic configuration models, YAML loader/saver, and environment variable overrides.
-- [`src/sonarr.py`](../src/sonarr.py) & [`src/radarr.py`](../src/radarr.py): *arr REST API clients, the 4-step queue processing state machine, Season Pack Backfill, and Bulk Missing Episode Retry engines.
+- [`src/sonarr.py`](../src/sonarr.py) & [`src/radarr.py`](../src/radarr.py): *arr REST API clients, the 4-step queue processing state machine, Season Pack Backfill, Bulk Missing Episode Retry, and Missing Movie Search engines.
+- [`src/stalled_cleaner.py`](../src/stalled_cleaner.py): Optional Stalled Public Torrent Cleaner with qBittorrent auto-discovery, private-tracker/tag safety guards, and blocklist + re-search cleanup.
 - [`src/extractor.py`](../src/extractor.py): Archive header inspector (`7z l -slt`) and staging folder extractor.
 - [`src/ai/`](../src/ai/):
-  - [`base.py`](../src/ai/base.py): `AIProvider` interface, `Stage1TriageResult`, `Stage2DecisionResult`, `BackfillPackMatchResult`, and `BackfillBulkEpisodesMatchResult` schemas.
-  - [`gemini.py`](../src/ai/gemini.py): Google Gemini provider with automatic fastest-model discovery, 404 self-healing, and bulk episode matching.
-  - [`ollama.py`](../src/ai/ollama.py): Local Ollama JSON-schema provider with bulk episode matching.
+  - [`base.py`](../src/ai/base.py): `AIProvider` interface, `Stage1TriageResult`, `Stage2DecisionResult`, `BackfillPackMatchResult`, `BackfillBulkEpisodesMatchResult` schemas, and shared chunking logic.
+  - [`gemini.py`](../src/ai/gemini.py): Google Gemini provider with multi-model auto-discovery, 2-pass rotation, persistent catalog caching, 404 self-healing, and bulk episode matching.
+  - [`ollama.py`](../src/ai/ollama.py): Local Ollama JSON-schema provider with candidate chunking, Stage 3 schema repair, and bulk episode matching.
   - [`fallback.py`](../src/ai/fallback.py): Automatic failover wrapper between primary and secondary AI providers.
 - [`src/database.py`](../src/database.py) & [`src/metrics.py`](../src/metrics.py): SQLite WAL persistence, retention purging, token analytics, cooldown tracking, and retry state management.
-- [`src/web.py`](../src/web.py): Zero-dependency embedded Web UI dashboard and REST API (`/api/metrics`, `/api/history`, `/api/tokens`, `/api/retry`, `/api/backfill`, `/api/episode-retry`, `/api/config`).
+- [`src/web.py`](../src/web.py): Zero-dependency embedded Web UI dashboard and REST API (`/api/metrics`, `/api/history`, `/api/history/clear`, `/api/tokens`, `/api/retry`, `/api/backfill`, `/api/episode-retry`, `/api/movie-search`, `/api/stalled-cleaner`, `/api/ollama/*`, `/api/config`).

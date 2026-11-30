@@ -7,6 +7,7 @@ from src.config import (
     AppConfig,
     MissingMovieSearchConfig,
     config_to_dict,
+    load_config,
     update_config_from_dict,
 )
 from src.radarr import RadarrClient
@@ -297,6 +298,25 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         )
 
         mock_radarr.run_missing_movie_search.assert_called_once()
+
+    def test_radarr_movie_search_and_extraction_env_overrides(self):
+        """Verify RADARR_MOVIE_SEARCH_* and EXTRACTION_STAGING_SUFFIX env vars override defaults."""
+        env_vars = {
+            "RADARR_MOVIE_SEARCH_ENABLED": "true",
+            "RADARR_MOVIE_SEARCH_CRON": "15 4 * * *",
+            "RADARR_MOVIE_SEARCH_MIN_RELEASE_DELAY_DAYS": "3",
+            "RADARR_MOVIE_SEARCH_MAX_MOVIES_PER_RUN": "12",
+            "RADARR_MOVIE_SEARCH_COOLDOWN_DAYS": "14",
+            "EXTRACTION_STAGING_SUFFIX": "_unpacked",
+        }
+        with patch.dict("os.environ", env_vars, clear=False):
+            loaded = load_config("/tmp/nonexistent_aimportarr_test_config.yml")
+            self.assertTrue(loaded.radarr.missing_movie_search.enabled)
+            self.assertEqual(loaded.radarr.missing_movie_search.cron, "15 4 * * *")
+            self.assertEqual(loaded.radarr.missing_movie_search.min_release_delay_days, 3)
+            self.assertEqual(loaded.radarr.missing_movie_search.max_movies_per_run, 12)
+            self.assertEqual(loaded.radarr.missing_movie_search.movie_cooldown_days, 14)
+            self.assertEqual(loaded.extraction.staging_suffix, "_unpacked")
 
 
 if __name__ == "__main__":

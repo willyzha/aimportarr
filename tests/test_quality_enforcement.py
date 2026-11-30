@@ -1653,6 +1653,62 @@ class QualityEnforcementTests(unittest.IsolatedAsyncioTestCase):
             ok = await self.radarr.trigger_manual_import(files_to_import)
             self.assertTrue(ok)
 
+    async def test_sonarr_trigger_manual_import_post_verification_fails_if_episode_has_no_file(self):
+        """Sonarr command may report 'completed' even if background import failed. Verification must call get_series_episodes and catch this."""
+        cmd_id = 9998
+        files_to_import = [{
+            "path": "/data/downloads/Test.Show.S01E01.mkv",
+            "seriesId": 42,
+            "episodeIds": [501],
+            "downloadId": "dl-sonarr-stuck-1",
+            "quality": {"quality": {"id": 5, "name": "WEBDL-720p"}},
+        }]
+
+        stuck_queue = [{
+            "downloadId": "dl-sonarr-stuck-1",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importBlocked",
+            "statusMessages": [{"messages": ["Unable to parse download"]}],
+        }]
+
+        with patch.object(self.sonarr, "_post", new_callable=AsyncMock, return_value={"id": cmd_id}), \
+             patch.object(self.sonarr, "_get", new_callable=AsyncMock, return_value={"status": "completed", "message": "Manually imported 1 files"}), \
+             patch.object(self.sonarr, "get_queue", new_callable=AsyncMock, return_value=stuck_queue), \
+             patch.object(self.sonarr, "get_series_episodes", new_callable=AsyncMock, return_value=[{"id": 501, "hasFile": False}]) as mock_eps, \
+             patch("src.sonarr.asyncio.sleep", new_callable=AsyncMock):
+
+            ok = await self.sonarr.trigger_manual_import(files_to_import)
+            self.assertFalse(ok)
+            mock_eps.assert_awaited_once_with(42)
+
+    async def test_sonarr_trigger_manual_import_post_verification_succeeds_if_episode_has_file(self):
+        """When episode hasFile == True even if queue item still shows warning, post-import verification succeeds."""
+        cmd_id = 9998
+        files_to_import = [{
+            "path": "/data/downloads/Test.Show.S01E01.mkv",
+            "seriesId": 42,
+            "episodeIds": [501],
+            "downloadId": "dl-sonarr-stuck-2",
+            "quality": {"quality": {"id": 5, "name": "WEBDL-720p"}},
+        }]
+
+        stuck_queue = [{
+            "downloadId": "dl-sonarr-stuck-2",
+            "trackedDownloadStatus": "warning",
+            "trackedDownloadState": "importBlocked",
+            "statusMessages": [{"messages": ["Pack still has leftover files"]}],
+        }]
+
+        with patch.object(self.sonarr, "_post", new_callable=AsyncMock, return_value={"id": cmd_id}), \
+             patch.object(self.sonarr, "_get", new_callable=AsyncMock, return_value={"status": "completed"}), \
+             patch.object(self.sonarr, "get_queue", new_callable=AsyncMock, return_value=stuck_queue), \
+             patch.object(self.sonarr, "get_series_episodes", new_callable=AsyncMock, return_value=[{"id": 501, "hasFile": True}]) as mock_eps, \
+             patch("src.sonarr.asyncio.sleep", new_callable=AsyncMock):
+
+            ok = await self.sonarr.trigger_manual_import(files_to_import)
+            self.assertTrue(ok)
+            mock_eps.assert_awaited_once_with(42)
+
     def test_stuck_queue_item_previously_marked_imported_is_eligible_for_reevaluation(self):
         """When history says 'imported' but the item is still sitting in queue with warning/importblocked, re-evaluate!"""
         from src.metrics import metrics

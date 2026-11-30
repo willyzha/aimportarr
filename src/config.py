@@ -596,12 +596,34 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         config.radarr.url = env_radarr_url
     if env_radarr_key := os.getenv("RADARR_API_KEY"):
         config.radarr.api_key = env_radarr_key
+    if env_rms_enabled := os.getenv("RADARR_MOVIE_SEARCH_ENABLED"):
+        config.radarr.missing_movie_search.enabled = env_rms_enabled.lower() in ("true", "1", "yes")
+    if env_rms_cron := os.getenv("RADARR_MOVIE_SEARCH_CRON"):
+        config.radarr.missing_movie_search.cron = normalize_cron_expr(env_rms_cron, fallback="0 3 * * *")
+    if env_rms_delay := os.getenv("RADARR_MOVIE_SEARCH_MIN_RELEASE_DELAY_DAYS"):
+        try:
+            config.radarr.missing_movie_search.min_release_delay_days = max(0, int(env_rms_delay))
+        except ValueError:
+            pass
+    if env_rms_max := os.getenv("RADARR_MOVIE_SEARCH_MAX_MOVIES_PER_RUN"):
+        try:
+            config.radarr.missing_movie_search.max_movies_per_run = max(1, int(env_rms_max))
+        except ValueError:
+            pass
+    if env_rms_cooldown := os.getenv("RADARR_MOVIE_SEARCH_COOLDOWN_DAYS"):
+        try:
+            config.radarr.missing_movie_search.movie_cooldown_days = max(1, int(env_rms_cooldown))
+        except ValueError:
+            pass
 
     # Extraction overrides
     if env_extraction_enabled := os.getenv("EXTRACTION_ENABLED"):
         config.extraction.enabled = env_extraction_enabled.lower() in ("true", "1", "yes")
     if env_delete_after_import := os.getenv("EXTRACTION_DELETE_AFTER_IMPORT"):
         config.extraction.delete_after_import = env_delete_after_import.lower() in ("true", "1", "yes")
+    if env_staging_suffix := os.getenv("EXTRACTION_STAGING_SUFFIX"):
+        if env_staging_suffix.strip():
+            config.extraction.staging_suffix = env_staging_suffix.strip()
 
     # Stalled Cleaner overrides
     if env_sc_enabled := os.getenv("STALLED_CLEANER_ENABLED"):
