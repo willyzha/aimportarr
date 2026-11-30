@@ -12,6 +12,7 @@ from .cron import get_next_cron_run
 from .ai import get_ai_provider
 from .sonarr import SonarrClient
 from .radarr import RadarrClient
+from .stalled_cleaner import run_stalled_torrent_cleaner
 from .metrics import metrics
 from .web import WebServerRunner
 
@@ -210,6 +211,7 @@ async def automation_worker_loop(
     movie_search_event: Optional[asyncio.Event] = None,
     state: Optional[Dict[str, Any]] = None,
     config: Optional[AppConfig] = None,
+    stalled_cleaner_event: Optional[asyncio.Event] = None,
     **kwargs,
 ):
     """
@@ -217,10 +219,13 @@ async def automation_worker_loop(
     1. Sonarr Season Pack Backfill
     2. Sonarr Ongoing Season Missing Episode Retry
     3. Radarr Missing Movie Search
+    4. Stalled Public Torrent Cleaner
     - Runs on-demand when an event is set or automatically on each feature's configured cron schedule.
     """
     if movie_search_event is None:
         movie_search_event = asyncio.Event()
+    if stalled_cleaner_event is None:
+        stalled_cleaner_event = asyncio.Event()
     if state is None:
         state = {}
     if config is None:
@@ -229,9 +234,11 @@ async def automation_worker_loop(
     next_bf_run: Optional[datetime] = None
     next_mer_run: Optional[datetime] = None
     next_mms_run: Optional[datetime] = None
+    next_sc_run: Optional[datetime] = None
     last_bf_cron: Optional[str] = None
     last_mer_cron: Optional[str] = None
     last_mms_cron: Optional[str] = None
+    last_sc_cron: Optional[str] = None
 
     while running:
         try:
@@ -241,6 +248,8 @@ async def automation_worker_loop(
             episode_retry_event.clear()
             manual_movie_search = movie_search_event.is_set()
             movie_search_event.clear()
+            manual_stalled_clean = stalled_cleaner_event.is_set()
+            stalled_cleaner_event.clear()
 
             now_local = datetime.now().astimezone()
             curr_sonarr: Optional[SonarrClient] = state.get("sonarr_client")
@@ -420,8 +429,74 @@ async def automation_worker_loop(
                         next_run=next_mms_run.astimezone(timezone.utc).isoformat(),
                     )
 
+            # 4. Stalled Public Torrent Cleaner
+            sc_cfg = config.stalled_cleaner
+            sc_enabled = sc_cfg.enabled and bool(curr_sonarr or curr_radarr)
+            now_local = datetime.now().astimezone()
+            if not sc_enabled:
+                metrics.update_task_status("stalled_cleaner", state="disabled")
+                next_sc_run = None
+            else:
+                if sc_cfg.cron != last_sc_cron:
+                    last_sc_cron = sc_cfg.cron
+                    next_sc_run = None
+
+                if next_sc_run is None:
+                    try:
+                        next_sc_run = get_next_cron_run(sc_cfg.cron, now_local)
+                        metrics.update_task_status(
+                            "stalled_cleaner",
+                            state="idle",
+                            next_run=next_sc_run.astimezone(timezone.utc).isoformat(),
+                        )
+                    except Exception as e:
+                        logger.error(f"Invalid cron expression for stalled_cleaner '{sc_cfg.cron}': {e}")
+                        metrics.update_task_status(
+                            "stalled_cleaner",
+                            state="idle",
+                            progress=f"Invalid cron: {sc_cfg.cron}",
+                        )
+
+            sc_due = sc_enabled and next_sc_run is not None and now_local >= next_sc_run
+
+            if (manual_stalled_clean or sc_due) and (curr_sonarr or curr_radarr) and running and sc_enabled:
+                t0 = time.monotonic()
+                metrics.update_task_status(
+                    "stalled_cleaner",
+                    state="running",
+                    last_run=datetime.now(timezone.utc).isoformat(),
+                )
+                try:
+                    cleaned = await run_stalled_torrent_cleaner(
+                        curr_sonarr, curr_radarr, sc_cfg, dry_run=config.general.dry_run
+                    )
+                    dur = time.monotonic() - t0
+                    next_sc_run = get_next_cron_run(sc_cfg.cron, datetime.now().astimezone())
+                    metrics.update_task_status(
+                        "stalled_cleaner",
+                        state="idle",
+                        duration_sec=dur,
+                        items_grabbed=cleaned,
+                        next_run=next_sc_run.astimezone(timezone.utc).isoformat(),
+                    )
+                except Exception as e:
+                    logger.error(f"Error during Stalled Public Torrent Cleaner: {e}")
+                    next_sc_run = get_next_cron_run(sc_cfg.cron, datetime.now().astimezone())
+                    metrics.update_task_status(
+                        "stalled_cleaner",
+                        state="idle",
+                        progress=f"Error: {e}",
+                        next_run=next_sc_run.astimezone(timezone.utc).isoformat(),
+                    )
+
             for _ in range(5):
-                if not running or backfill_event.is_set() or episode_retry_event.is_set() or movie_search_event.is_set():
+                if (
+                    not running
+                    or backfill_event.is_set()
+                    or episode_retry_event.is_set()
+                    or movie_search_event.is_set()
+                    or stalled_cleaner_event.is_set()
+                ):
                     break
                 await asyncio.sleep(1.0)
         except asyncio.CancelledError:
@@ -500,6 +575,7 @@ async def main():
     backfill_event = asyncio.Event()
     episode_retry_event = asyncio.Event()
     movie_search_event = asyncio.Event()
+    stalled_cleaner_event = asyncio.Event()
     fifo_queue: asyncio.Queue[Tuple[str, Dict[str, Any], str]] = asyncio.Queue()
     in_flight_keys: Set[str] = set()
 
@@ -522,6 +598,10 @@ async def main():
             logger.info("Immediate Missing Movie Search check requested from Web UI.")
             loop.call_soon_threadsafe(movie_search_event.set)
             return
+        if source == "stalled_cleaner":
+            logger.info("Immediate Stalled Torrent Cleaner scan requested from Web UI.")
+            loop.call_soon_threadsafe(stalled_cleaner_event.set)
+            return
         logger.debug(f"Immediate queue scan requested (source: {source})")
         loop.call_soon_threadsafe(scan_event.set)
         if source == "retry_all":
@@ -531,6 +611,8 @@ async def main():
                 loop.call_soon_threadsafe(episode_retry_event.set)
             if config.radarr.missing_movie_search.enabled:
                 loop.call_soon_threadsafe(movie_search_event.set)
+            if config.stalled_cleaner.enabled:
+                loop.call_soon_threadsafe(stalled_cleaner_event.set)
         elif source.startswith("retry:"):
             if "season_backfill" in source:
                 if config.sonarr.season_pack_backfill.enabled:
@@ -541,6 +623,9 @@ async def main():
             elif "movie_search" in source or "missing_movie" in source:
                 if config.radarr.missing_movie_search.enabled:
                     loop.call_soon_threadsafe(movie_search_event.set)
+            elif "stalled_cleaner" in source or "stalled_torrent" in source:
+                if config.stalled_cleaner.enabled:
+                    loop.call_soon_threadsafe(stalled_cleaner_event.set)
 
     def on_config_updated(updated_config: AppConfig):
         logger.info("Hot-reloading runtime clients from updated Web UI configuration...")
@@ -570,7 +655,14 @@ async def main():
         fifo_worker_loop(fifo_queue, in_flight_keys, state, config)
     )
     automation_task = asyncio.create_task(
-        automation_worker_loop(backfill_event, episode_retry_event, movie_search_event, state, config)
+        automation_worker_loop(
+            backfill_event,
+            episode_retry_event,
+            movie_search_event,
+            state,
+            config,
+            stalled_cleaner_event=stalled_cleaner_event,
+        )
     )
 
     try:

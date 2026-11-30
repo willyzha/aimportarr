@@ -66,6 +66,22 @@ class MetricsTracker:
                 "current_progress": None,
                 "next_run": None,
             },
+            "missing_movie_search": {
+                "state": "idle",
+                "last_run": None,
+                "last_duration_sec": None,
+                "items_grabbed_last_run": 0,
+                "current_progress": None,
+                "next_run": None,
+            },
+            "stalled_cleaner": {
+                "state": "idle",
+                "last_run": None,
+                "last_duration_sec": None,
+                "items_grabbed_last_run": 0,
+                "current_progress": None,
+                "next_run": None,
+            },
         }
 
         # Detailed breakdowns

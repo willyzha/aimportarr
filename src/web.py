@@ -2230,6 +2230,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div><span class="task-meta-label">Next Scheduled:</span> <span class="task-meta-value" id="task-movie-search-next-run">--</span></div>
           </div>
         </div>
+
+        <!-- Stalled Public Torrent Cleaner Task Card -->
+        <div class="task-card" id="task-stalled-cleaner-card">
+          <div class="task-card-top">
+            <div class="task-info">
+              <div class="task-title-row">
+                <span class="task-name">🧹 Stalled Torrent Cleaner</span>
+                <span class="badge task-badge-idle" id="task-stalled-cleaner-badge">Idle</span>
+              </div>
+              <div class="task-desc">Removes &amp; blocklists dead public torrents in Sonarr/Radarr while protecting ignored tags</div>
+            </div>
+            <button class="btn btn-sm" id="btn-trigger-stalled-cleaner" onclick="triggerStalledCleanerNow()" title="Run Stalled Torrent Cleaner scan now">
+              <span>▶</span> Clean Stalled
+            </button>
+          </div>
+          <div class="task-progress-box" id="task-stalled-cleaner-progress-box" style="display: none;">
+            <div class="task-spinner"></div>
+            <span class="task-progress-text" id="task-stalled-cleaner-progress-text">Scanning queues...</span>
+          </div>
+          <div class="task-meta-row">
+            <div><span class="task-meta-label">Last Run:</span> <span class="task-meta-value" id="task-stalled-cleaner-last-run">Never</span></div>
+            <div><span class="task-meta-label">Last Cleaned:</span> <span class="task-meta-value" id="task-stalled-cleaner-last-grabbed">0 cleaned</span></div>
+            <div><span class="task-meta-label">Next Scheduled:</span> <span class="task-meta-value" id="task-stalled-cleaner-next-run">--</span></div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -2879,6 +2904,76 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div style="margin-top: 0.35rem; display: flex; justify-content: flex-end;">
               <button type="button" class="btn btn-sm" onclick="triggerMovieSearchNow()" title="Run an immediate Missing Movie Search check for Radarr in the background">🎬 Search Missing Movies Now</button>
             </div>
+          </div>
+        </div>
+
+        <!-- Stalled Public Torrent Cleaner -->
+        <div class="analytics-card">
+          <div class="analytics-card-title"><span>🧹</span> Stalled Public Torrent Cleaner</div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label" style="margin-bottom: 0;">Enable Stalled Torrent Cleaner</div>
+              <div class="form-hint">Periodically removes &amp; blocklists dead stalledDL/metaDL public torrents in Sonarr &amp; Radarr</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-stalled-enabled">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="form-grid-2" style="margin-top: 0.75rem;">
+            <div class="form-group">
+              <label class="form-label" for="cfg-stalled-cron">Schedule (Cron)</label>
+              <input type="text" id="cfg-stalled-cron" class="form-input" value="*/15 * * * *" placeholder="*/15 * * * *">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cfg-stalled-max-hours">Max Stalled Time (hours)</label>
+              <input type="number" step="0.5" min="0.25" id="cfg-stalled-max-hours" class="form-input" value="6">
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="cfg-stalled-ignore-tags">Ignored qBittorrent Tags (comma-separated)</label>
+            <input type="text" id="cfg-stalled-ignore-tags" class="form-input" value="private" placeholder="private, keep, cross-seed">
+            <div class="form-hint">Torrents carrying any of these qBittorrent tags will never be touched</div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label" style="margin-bottom: 0;">Always Protect Private Trackers</div>
+              <div class="form-hint">Skip torrents flagged as private in qBittorrent (even before tracker tags apply)</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-stalled-ignore-private">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <div class="form-label" style="margin-bottom: 0;">Include Stuck Metadata (metaDL)</div>
+              <div class="form-hint">Also clean public magnet downloads stuck fetching metadata past the threshold</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-stalled-meta">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="form-row" style="margin-bottom: 0.75rem;">
+            <div>
+              <div class="form-label" style="margin-bottom: 0;">Trigger Replacement Search</div>
+              <div class="form-hint">Ask Sonarr/Radarr to search for another release after blocklisting</div>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="cfg-stalled-research">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div style="margin-top: 0.35rem; display: flex; justify-content: flex-end;">
+            <button type="button" class="btn btn-sm" onclick="triggerStalledCleanerNow()" title="Run Stalled Torrent Cleaner scan now">🧹 Clean Stalled Now</button>
           </div>
         </div>
 
@@ -3572,7 +3667,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         'no_importable_files': { label: 'No Video Files', class: 'cat-no-files' },
         'season_backfill': { label: 'Season Backfill', class: 'cat-backfill' },
         'episode_retry': { label: 'Episode Retry', class: 'cat-ep-retry' },
-        'missing_movie': { label: 'Movie Search', class: 'cat-movie-search' }
+        'missing_movie': { label: 'Movie Search', class: 'cat-movie-search' },
+        'stalled_torrent': { label: 'Stalled Torrent', class: 'cat-malware' }
       };
       if (map[cat]) {
         return `<span class="badge badge-category ${map[cat].class}">${map[cat].label}</span>`;
@@ -3589,10 +3685,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (cat === 'season_backfill') src = 'season_backfill';
         else if (cat === 'episode_retry') src = 'episode_retry';
         else if (cat === 'missing_movie') src = 'movie_search';
+        else if (cat === 'stalled_torrent') src = 'stalled_cleaner';
         else src = 'queue';
       }
 
-      const isAutomated = (src === 'season_backfill' || src === 'episode_retry' || src === 'movie_search');
+      const isAutomated = (src === 'season_backfill' || src === 'episode_retry' || src === 'movie_search' || src === 'stalled_cleaner');
       let badgeLabel = '📥 Queue Rescue';
       let badgeClass = 'badge-trigger-queue';
       let originTitle = 'Stuck Queue Rescue';
@@ -3609,6 +3706,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         badgeLabel = '🎬 Movie Search';
         badgeClass = 'badge-trigger-automated';
         originTitle = 'Proactive Missing Movie Search';
+      } else if (src === 'stalled_cleaner') {
+        badgeLabel = '🧹 Stalled Cleaner';
+        badgeClass = 'badge-trigger-automated';
+        originTitle = 'Automated Stalled Torrent Cleaner';
       }
 
       let grabText = '';
@@ -4206,6 +4307,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           lastGrabbedId: 'task-movie-search-last-grabbed',
           nextRunId: 'task-movie-search-next-run',
           grabLabel: 'movies'
+        },
+        {
+          key: 'stalled_cleaner',
+          cardId: 'task-stalled-cleaner-card',
+          badgeId: 'task-stalled-cleaner-badge',
+          btnId: 'btn-trigger-stalled-cleaner',
+          btnLabel: 'Clean Stalled',
+          progressBoxId: 'task-stalled-cleaner-progress-box',
+          progressTextId: 'task-stalled-cleaner-progress-text',
+          lastRunId: 'task-stalled-cleaner-last-run',
+          lastGrabbedId: 'task-stalled-cleaner-last-grabbed',
+          nextRunId: 'task-stalled-cleaner-next-run',
+          grabLabel: 'cleaned'
         }
       ];
 
@@ -4508,6 +4622,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function triggerStalledCleanerNow() {
+      const btn = document.getElementById('btn-trigger-stalled-cleaner');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/stalled-cleaner', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok && data.status === 'ok') {
+          showToast('Stalled Torrent Cleaner scan started in background!', 'success');
+          setTimeout(() => fetchData(true), 400);
+        } else {
+          showToast(data.message || 'Failed to trigger Stalled Torrent Cleaner', 'danger');
+        }
+      } catch (e) {
+        console.error(e);
+        showToast('Network error triggering Stalled Torrent Cleaner', 'danger');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function updateActionCellState(id, retryRequested) {
       const it = rawHistory.find(x => x.id === id);
       if (it) {
@@ -4728,6 +4862,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           delete_after_import: Boolean(document.getElementById('cfg-extract-delete')?.checked),
           staging_suffix: (document.getElementById('cfg-extract-suffix')?.value || '').trim() || '_extracted'
         },
+        stalled_cleaner: {
+          enabled: Boolean(document.getElementById('cfg-stalled-enabled')?.checked),
+          cron: (document.getElementById('cfg-stalled-cron')?.value || '').trim() || '*/15 * * * *',
+          max_stalled_hours: parseFloat(document.getElementById('cfg-stalled-max-hours')?.value) || 6.0,
+          include_metadata_stuck: Boolean(document.getElementById('cfg-stalled-meta')?.checked),
+          ignore_tags: (document.getElementById('cfg-stalled-ignore-tags')?.value || '').split(',').map(t => t.trim()).filter(Boolean),
+          ignore_private_trackers: Boolean(document.getElementById('cfg-stalled-ignore-private')?.checked),
+          trigger_research: Boolean(document.getElementById('cfg-stalled-research')?.checked)
+        },
         database: {
           retention_days: parseInt(document.getElementById('cfg-db-retention')?.value, 10) || 30
         },
@@ -4798,6 +4941,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const s = cfg.sonarr || {};
         const r = cfg.radarr || {};
         const ex = cfg.extraction || {};
+        const sc = cfg.stalled_cleaner || {};
         const db = cfg.database || {};
 
         document.getElementById('cfg-dry-run').checked = Boolean(g.dry_run);
@@ -4856,6 +5000,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('cfg-extract-enabled').checked = ex.enabled !== false;
         document.getElementById('cfg-extract-delete').checked = ex.delete_after_import !== false;
         document.getElementById('cfg-extract-suffix').value = ex.staging_suffix || '_extracted';
+        document.getElementById('cfg-stalled-enabled').checked = Boolean(sc.enabled);
+        document.getElementById('cfg-stalled-cron').value = sc.cron || '*/15 * * * *';
+        document.getElementById('cfg-stalled-max-hours').value = sc.max_stalled_hours ?? 6.0;
+        document.getElementById('cfg-stalled-ignore-tags').value = Array.isArray(sc.ignore_tags) ? sc.ignore_tags.join(', ') : (sc.ignore_tags || 'private');
+        document.getElementById('cfg-stalled-ignore-private').checked = sc.ignore_private_trackers !== false;
+        document.getElementById('cfg-stalled-meta').checked = sc.include_metadata_stuck !== false;
+        document.getElementById('cfg-stalled-research').checked = sc.trigger_research !== false;
         document.getElementById('cfg-db-retention').value = db.retention_days ?? 30;
 
         const pmContainer = document.getElementById('cfg-path-mappings-list');
@@ -5780,6 +5931,15 @@ class MetricsHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({
                 "status": "ok",
                 "message": "Missing Movie Search check triggered.",
+            })
+            return
+
+        if path == "/api/stalled-cleaner":
+            if self.on_trigger_scan:
+                self.on_trigger_scan("stalled_cleaner")
+            self._send_json({
+                "status": "ok",
+                "message": "Stalled Public Torrent Cleaner scan triggered.",
             })
             return
 

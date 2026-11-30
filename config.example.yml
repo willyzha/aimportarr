@@ -97,6 +97,21 @@ extraction:
   staging_suffix: "_extracted"
 
 # ==========================================
+# Stalled Public Torrent Cleaner (Optional)
+# ==========================================
+# Automatically removes, blocklists, and re-searches public torrents stuck in
+# stalledDL / metaDL for longer than max_stalled_hours while skipping ignored tags.
+stalled_cleaner:
+  enabled: false
+  cron: "*/15 * * * *"
+  max_stalled_hours: 6.0
+  include_metadata_stuck: true
+  ignore_tags:
+    - "private"
+  ignore_private_trackers: true
+  trigger_research: true
+
+# ==========================================
 # Web UI & Metrics Monitor
 # ==========================================
 web:

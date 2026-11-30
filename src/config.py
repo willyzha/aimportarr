@@ -98,6 +98,27 @@ class ExtractionConfig(BaseModel):
     delete_after_import: bool = True
     staging_suffix: str = "_extracted"
 
+class StalledCleanerConfig(BaseModel):
+    model_config = {"extra": "ignore"}
+    enabled: bool = False
+    cron: str = "*/15 * * * *"
+    max_stalled_hours: float = 6.0
+    include_metadata_stuck: bool = True
+    ignore_tags: List[str] = Field(default_factory=lambda: ["private"])
+    ignore_private_trackers: bool = True
+    trigger_research: bool = True
+
+    def __init__(self, **kwargs):
+        if "cron" in kwargs and kwargs["cron"]:
+            kwargs["cron"] = normalize_cron_expr(str(kwargs["cron"]), fallback="*/15 * * * *")
+        if "ignore_tags" in kwargs:
+            raw = kwargs["ignore_tags"]
+            if isinstance(raw, str):
+                kwargs["ignore_tags"] = [t.strip() for t in raw.split(",") if t.strip()]
+            elif isinstance(raw, list):
+                kwargs["ignore_tags"] = [str(t).strip() for t in raw if str(t).strip()]
+        super().__init__(**kwargs)
+
 class WebConfig(BaseModel):
     enabled: bool = True
     host: str = "0.0.0.0"
@@ -126,6 +147,7 @@ class AppConfig(BaseModel):
     sonarr: SonarrConfig = Field(default_factory=SonarrConfig)
     radarr: RadarrConfig = Field(default_factory=RadarrConfig)
     extraction: ExtractionConfig = Field(default_factory=ExtractionConfig)
+    stalled_cleaner: StalledCleanerConfig = Field(default_factory=StalledCleanerConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     path_mappings: List[PathMapping] = Field(default_factory=list)
@@ -155,6 +177,8 @@ class AppConfig(BaseModel):
             kwargs["radarr"] = RadarrConfig(**r_d)
         if isinstance(kwargs.get("extraction"), dict):
             kwargs["extraction"] = ExtractionConfig(**kwargs["extraction"])
+        if isinstance(kwargs.get("stalled_cleaner"), dict):
+            kwargs["stalled_cleaner"] = StalledCleanerConfig(**kwargs["stalled_cleaner"])
         if isinstance(kwargs.get("web"), dict):
             kwargs["web"] = WebConfig(**kwargs["web"])
         if isinstance(kwargs.get("database"), dict):
@@ -251,6 +275,15 @@ def config_to_dict(config: AppConfig) -> Dict[str, Any]:
             "enabled": bool(config.extraction.enabled),
             "delete_after_import": bool(config.extraction.delete_after_import),
             "staging_suffix": str(config.extraction.staging_suffix),
+        },
+        "stalled_cleaner": {
+            "enabled": bool(config.stalled_cleaner.enabled),
+            "cron": str(config.stalled_cleaner.cron),
+            "max_stalled_hours": float(config.stalled_cleaner.max_stalled_hours),
+            "include_metadata_stuck": bool(config.stalled_cleaner.include_metadata_stuck),
+            "ignore_tags": list(config.stalled_cleaner.ignore_tags or []),
+            "ignore_private_trackers": bool(config.stalled_cleaner.ignore_private_trackers),
+            "trigger_research": bool(config.stalled_cleaner.trigger_research),
         },
         "web": {
             "enabled": bool(config.web.enabled),
@@ -377,6 +410,27 @@ def update_config_from_dict(config: AppConfig, data: Dict[str, Any]) -> AppConfi
             config.extraction.delete_after_import = bool(ex["delete_after_import"])
         if "staging_suffix" in ex and ex["staging_suffix"]:
             config.extraction.staging_suffix = str(ex["staging_suffix"]).strip()
+
+    if "stalled_cleaner" in data and isinstance(data["stalled_cleaner"], dict):
+        sc = data["stalled_cleaner"]
+        if "enabled" in sc and sc["enabled"] is not None:
+            config.stalled_cleaner.enabled = bool(sc["enabled"])
+        if "cron" in sc and sc["cron"] is not None and str(sc["cron"]).strip():
+            config.stalled_cleaner.cron = normalize_cron_expr(str(sc["cron"]), fallback="*/15 * * * *")
+        if "max_stalled_hours" in sc and sc["max_stalled_hours"] is not None:
+            config.stalled_cleaner.max_stalled_hours = max(0.25, float(sc["max_stalled_hours"]))
+        if "include_metadata_stuck" in sc and sc["include_metadata_stuck"] is not None:
+            config.stalled_cleaner.include_metadata_stuck = bool(sc["include_metadata_stuck"])
+        if "ignore_tags" in sc and sc["ignore_tags"] is not None:
+            raw_tags = sc["ignore_tags"]
+            if isinstance(raw_tags, str):
+                config.stalled_cleaner.ignore_tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+            elif isinstance(raw_tags, list):
+                config.stalled_cleaner.ignore_tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+        if "ignore_private_trackers" in sc and sc["ignore_private_trackers"] is not None:
+            config.stalled_cleaner.ignore_private_trackers = bool(sc["ignore_private_trackers"])
+        if "trigger_research" in sc and sc["trigger_research"] is not None:
+            config.stalled_cleaner.trigger_research = bool(sc["trigger_research"])
 
     if "web" in data and isinstance(data["web"], dict):
         w = data["web"]
@@ -548,6 +602,25 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
         config.extraction.enabled = env_extraction_enabled.lower() in ("true", "1", "yes")
     if env_delete_after_import := os.getenv("EXTRACTION_DELETE_AFTER_IMPORT"):
         config.extraction.delete_after_import = env_delete_after_import.lower() in ("true", "1", "yes")
+
+    # Stalled Cleaner overrides
+    if env_sc_enabled := os.getenv("STALLED_CLEANER_ENABLED"):
+        config.stalled_cleaner.enabled = env_sc_enabled.lower() in ("true", "1", "yes")
+    if env_sc_cron := os.getenv("STALLED_CLEANER_CRON"):
+        config.stalled_cleaner.cron = normalize_cron_expr(env_sc_cron, fallback="*/15 * * * *")
+    if env_sc_hours := os.getenv("STALLED_CLEANER_MAX_HOURS"):
+        try:
+            config.stalled_cleaner.max_stalled_hours = max(0.25, float(env_sc_hours.strip()))
+        except ValueError:
+            pass
+    if env_sc_meta := os.getenv("STALLED_CLEANER_INCLUDE_METADATA"):
+        config.stalled_cleaner.include_metadata_stuck = env_sc_meta.lower() in ("true", "1", "yes")
+    if (env_sc_tags := os.getenv("STALLED_CLEANER_IGNORE_TAGS")) is not None:
+        config.stalled_cleaner.ignore_tags = [t.strip() for t in env_sc_tags.split(",") if t.strip()]
+    if env_sc_priv := os.getenv("STALLED_CLEANER_IGNORE_PRIVATE"):
+        config.stalled_cleaner.ignore_private_trackers = env_sc_priv.lower() in ("true", "1", "yes")
+    if env_sc_research := os.getenv("STALLED_CLEANER_TRIGGER_RESEARCH"):
+        config.stalled_cleaner.trigger_research = env_sc_research.lower() in ("true", "1", "yes")
 
     # Path mappings override from environment variable (e.g. PATH_MAPPINGS="/downloads:/data/downloads,/remote:/local")
     if env_path_mappings := os.getenv("PATH_MAPPINGS"):

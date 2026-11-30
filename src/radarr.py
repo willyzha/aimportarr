@@ -159,6 +159,15 @@ class RadarrClient:
             logger.error(f"Failed to fetch movies list from Radarr: {e}")
             return []
 
+    async def get_download_clients(self) -> List[Dict[str, Any]]:
+        """Fetch configured download clients from Radarr."""
+        try:
+            res = await self._get("downloadclient")
+            return res if isinstance(res, list) else []
+        except Exception as e:
+            logger.debug(f"Failed to fetch download clients from Radarr: {e}")
+            return []
+
     async def get_manual_import_items(
         self, folder: str, download_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
