@@ -4806,6 +4806,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let settingsBaselineSnapshot = null;
 
     function collectSettingsPayload() {
+      const parseIntOr = (id, fallback) => {
+        const raw = document.getElementById(id)?.value;
+        const parsed = parseInt(raw, 10);
+        return Number.isNaN(parsed) ? fallback : parsed;
+      };
+      const parseFloatOr = (id, fallback) => {
+        const raw = document.getElementById(id)?.value;
+        const parsed = parseFloat(raw);
+        return Number.isNaN(parsed) ? fallback : parsed;
+      };
+
       const mappings = [];
       document.querySelectorAll('.path-mapping-row').forEach(row => {
         const f = row.querySelector('.pm-from')?.value.trim();
@@ -4819,7 +4830,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           reject_on_low_confidence: Boolean(document.getElementById('cfg-reject-low-conf')?.checked),
           min_confidence: parseFloat(document.getElementById('cfg-min-confidence')?.value) || 0.85,
           check_interval_seconds: parseInt(document.getElementById('cfg-check-interval')?.value, 10) || 30,
-          ai_cooldown_seconds: parseFloat(document.getElementById('cfg-ai-cooldown')?.value) ?? 4.0,
+          ai_cooldown_seconds: parseFloatOr('cfg-ai-cooldown', 4.0),
           log_level: document.getElementById('cfg-log-level')?.value || 'INFO',
           timezone: (document.getElementById('cfg-timezone')?.value || '').trim()
         },
@@ -4843,14 +4854,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           season_pack_backfill: {
             enabled: Boolean(document.getElementById('cfg-sonarr-backfill-enabled')?.checked),
             cron: (document.getElementById('cfg-sonarr-backfill-cron')?.value || '').trim() || '0 2 * * *',
-            min_missing_days: parseInt(document.getElementById('cfg-sonarr-backfill-missing-days')?.value, 10) ?? 3,
+            min_missing_days: parseIntOr('cfg-sonarr-backfill-missing-days', 3),
             max_seasons_per_run: parseInt(document.getElementById('cfg-sonarr-backfill-max-seasons')?.value, 10) || 3,
             season_cooldown_days: parseInt(document.getElementById('cfg-sonarr-backfill-cooldown')?.value, 10) || 7
           },
           missing_episode_retry: {
             enabled: Boolean(document.getElementById('cfg-sonarr-ep-retry-enabled')?.checked),
             cron: (document.getElementById('cfg-sonarr-ep-retry-cron')?.value || '').trim() || '0 */6 * * *',
-            min_air_delay_hours: parseInt(document.getElementById('cfg-sonarr-ep-retry-delay')?.value, 10) ?? 6,
+            min_air_delay_hours: parseIntOr('cfg-sonarr-ep-retry-delay', 6),
             max_episodes_per_run: parseInt(document.getElementById('cfg-sonarr-ep-retry-max')?.value, 10) || 5,
             episode_cooldown_hours: parseInt(document.getElementById('cfg-sonarr-ep-retry-cooldown')?.value, 10) || 24
           }
@@ -4862,7 +4873,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           missing_movie_search: {
             enabled: Boolean(document.getElementById('cfg-radarr-movie-search-enabled')?.checked),
             cron: (document.getElementById('cfg-radarr-movie-search-cron')?.value || '').trim() || '0 3 * * *',
-            min_release_delay_days: parseInt(document.getElementById('cfg-radarr-movie-search-delay')?.value, 10) ?? 1,
+            min_release_delay_days: parseIntOr('cfg-radarr-movie-search-delay', 1),
             max_movies_per_run: parseInt(document.getElementById('cfg-radarr-movie-search-max')?.value, 10) || 5,
             movie_cooldown_days: parseInt(document.getElementById('cfg-radarr-movie-search-cooldown')?.value, 10) || 7,
             min_seeders: (() => {

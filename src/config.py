@@ -1,3 +1,4 @@
+import logging
 import os
 import yaml
 from pathlib import Path
@@ -5,6 +6,8 @@ from typing import Optional, Literal, List, Dict, Any
 from pydantic import BaseModel, Field
 
 from .cron import interval_hours_to_cron, normalize_cron_expr
+
+logger = logging.getLogger("aimportarr.config")
 
 class GeneralConfig(BaseModel):
     dry_run: bool = False
@@ -77,8 +80,21 @@ class MissingMovieSearchConfig(BaseModel):
             kwargs["cron"] = interval_hours_to_cron(kwargs["interval_hours"])
         elif "cron" in kwargs and kwargs["cron"]:
             kwargs["cron"] = normalize_cron_expr(str(kwargs["cron"]), fallback="0 3 * * *")
-        if "min_custom_format_score" in kwargs and kwargs["min_custom_format_score"] == "":
-            kwargs["min_custom_format_score"] = None
+        if "min_custom_format_score" in kwargs:
+            raw_cf = kwargs["min_custom_format_score"]
+            if raw_cf is None or str(raw_cf).strip() == "":
+                kwargs["min_custom_format_score"] = None
+            elif isinstance(raw_cf, bool):
+                logger.warning("Ignoring boolean min_custom_format_score value: %r", raw_cf)
+                kwargs["min_custom_format_score"] = None
+            else:
+                try:
+                    kwargs["min_custom_format_score"] = (
+                        int(raw_cf) if isinstance(raw_cf, int) else int(str(raw_cf).strip())
+                    )
+                except (TypeError, ValueError):
+                    logger.warning("Invalid min_custom_format_score value %r; defaulting to None", raw_cf)
+                    kwargs["min_custom_format_score"] = None
         super().__init__(**kwargs)
 
 
@@ -417,8 +433,15 @@ def update_config_from_dict(config: AppConfig, data: Dict[str, Any]) -> AppConfi
                 raw_cf = mms["min_custom_format_score"]
                 if raw_cf is None or str(raw_cf).strip() == "":
                     config.radarr.missing_movie_search.min_custom_format_score = None
+                elif isinstance(raw_cf, bool):
+                    logger.warning("Ignoring boolean min_custom_format_score value: %r", raw_cf)
                 else:
-                    config.radarr.missing_movie_search.min_custom_format_score = int(raw_cf)
+                    try:
+                        config.radarr.missing_movie_search.min_custom_format_score = (
+                            int(raw_cf) if isinstance(raw_cf, int) else int(str(raw_cf).strip())
+                        )
+                    except (TypeError, ValueError):
+                        logger.warning("Invalid min_custom_format_score value %r; keeping existing value", raw_cf)
 
     if "extraction" in data and isinstance(data["extraction"], dict):
         ex = data["extraction"]

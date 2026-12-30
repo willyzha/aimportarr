@@ -1,7 +1,11 @@
 import unittest
 import asyncio
+import tempfile
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, AsyncMock, patch
+
+import httpx
 
 from src.config import (
     AppConfig,
@@ -865,6 +869,461 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         _, candidates_arg = self.mock_ai.evaluate_missing_movie.call_args[0]
         self.assertEqual([c["guid"] for c in candidates_arg], ["guid-web-1080p"])
         self.assertEqual(self.client.grab_release.call_args[1]["guid"], "guid-web-1080p")
+
+    async def test_r1_get_quality_profiles_skips_malformed_entries(self):
+        """R1: get_quality_profiles() skips malformed entries (e.g. id='bad') while retaining valid profiles."""
+        self.client._get = AsyncMock(
+            return_value=[
+                {"id": "bad", "name": "Malformed Profile"},
+                {"id": None, "name": "Missing ID Profile"},
+                "not-a-dict",
+                {"id": 9, "name": "Efficient 1080p", "items": []},
+                {"id": "12", "name": "4K Profile", "items": []},
+            ]
+        )
+        profiles = await self.client.get_quality_profiles()
+        self.assertEqual(set(profiles.keys()), {9, 12})
+        self.assertEqual(profiles[9]["name"], "Efficient 1080p")
+        self.assertEqual(profiles[12]["name"], "4K Profile")
+
+        # Non-list or exception returns {}
+        self.client._get = AsyncMock(return_value={"unexpected": True})
+        self.assertEqual(await self.client.get_quality_profiles(), {})
+
+        self.client._get = AsyncMock(side_effect=RuntimeError("API down"))
+        self.assertEqual(await self.client.get_quality_profiles(), {})
+
+    def test_r1_classify_movie_release_fail_closed_when_quality_profile_missing(self):
+        """R1: classify_movie_release fails closed for Tier 2 when qualityProfileId is set & quality_profile=None."""
+        rel_tier1_approved = {
+            "title": "Dune.Part.Two.2024.1080p.WEB-DL",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": True,
+            "protocol": "torrent",
+            "seeders": 10,
+            "rejections": [],
+        }
+        rel_tier1_cutoff = {
+            "title": "Dune.Part.Two.2024.1080p.WEB-DL",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 10,
+            "rejections": ["Existing file on disk has equal or higher quality"],
+        }
+        rel_tier2_unknown = {
+            "title": "Dune.II.2024.1080p.WEB-DL",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 10,
+            "rejections": ["Unknown Movie"],
+        }
+
+        movie_with_pid = {
+            "id": 401,
+            "title": "Dune: Part Two",
+            "cleanTitle": "duneparttwo",
+            "qualityProfileId": 9,
+        }
+        # Tier 1 still passes even when quality_profile is unavailable
+        self.assertEqual(
+            self.client.classify_movie_release(rel_tier1_approved, movie_with_pid, quality_profile=None),
+            "tier1_eligible",
+        )
+        self.assertEqual(
+            self.client.classify_movie_release(rel_tier1_cutoff, movie_with_pid, quality_profile=None),
+            "tier1_eligible",
+        )
+        # Tier 2 fails closed when qualityProfileId is set & quality_profile=None
+        self.assertEqual(
+            self.client.classify_movie_release(rel_tier2_unknown, movie_with_pid, quality_profile=None),
+            "rejected",
+        )
+
+        # Synthetic tests omitting qualityProfileId preserve backward compatibility
+        movie_without_pid = {
+            "id": 402,
+            "title": "Dune: Part Two",
+            "cleanTitle": "duneparttwo",
+        }
+        self.assertEqual(
+            self.client.classify_movie_release(rel_tier2_unknown, movie_without_pid, quality_profile=None),
+            "tier2_candidate",
+        )
+
+    async def test_r1_run_missing_movie_search_skips_tier2_when_profile_unavailable(self):
+        """R1: run_missing_movie_search skips Tier 2 AI & grab when profile is unavailable, while Tier 1 still grabs."""
+        now = datetime.now(timezone.utc)
+        released_date = (now - timedelta(days=5)).strftime("%Y-%m-%d")
+
+        movie_tier2_only = {
+            "id": 410,
+            "title": "Dune Part Two",
+            "cleanTitle": "duneparttwo",
+            "year": 2024,
+            "monitored": True,
+            "hasFile": False,
+            "digitalRelease": released_date,
+            "qualityProfileId": 9,
+        }
+        movie_has_tier1 = {
+            "id": 411,
+            "title": "Inception",
+            "cleanTitle": "inception",
+            "year": 2010,
+            "monitored": True,
+            "hasFile": False,
+            "digitalRelease": released_date,
+            "qualityProfileId": 9,
+        }
+
+        releases_by_movie = {
+            410: [
+                {
+                    "guid": "guid-410-tier2",
+                    "title": "Dune.II.2024.1080p.WEB-DL",
+                    "size": 4 * 1024 * 1024 * 1024,
+                    "approved": False,
+                    "protocol": "torrent",
+                    "seeders": 20,
+                    "rejections": ["Unknown Movie"],
+                    "indexerId": 4,
+                }
+            ],
+            411: [
+                {
+                    "guid": "guid-411-tier2",
+                    "title": "Inception.Special.Cut.2010.1080p.WEB-DL",
+                    "size": 4 * 1024 * 1024 * 1024,
+                    "approved": False,
+                    "protocol": "torrent",
+                    "seeders": 20,
+                    "rejections": ["Unknown Movie"],
+                    "indexerId": 4,
+                },
+                {
+                    "guid": "guid-411-tier1",
+                    "title": "Inception.2010.1080p.BluRay.x264",
+                    "size": 4 * 1024 * 1024 * 1024,
+                    "approved": True,
+                    "protocol": "torrent",
+                    "seeders": 20,
+                    "rejections": [],
+                    "indexerId": 4,
+                },
+            ],
+        }
+
+        for profiles_return in ({}, {1: {"id": 1, "name": "Other", "items": []}}):
+            with self.subTest(profiles_return=profiles_return):
+                self.client._attempted_movie_retry_keys.clear()
+                self.mock_ai.evaluate_missing_movie.reset_mock()
+                self.client.get_all_movies = AsyncMock(return_value=[movie_tier2_only, movie_has_tier1])
+                self.client.get_quality_profiles = AsyncMock(return_value=profiles_return)
+                self.client.get_movie_releases = AsyncMock(side_effect=lambda mid: releases_by_movie[mid])
+                self.client.grab_release = AsyncMock(return_value=True)
+
+                grabbed = await self.client.run_missing_movie_search(ai_provider=self.mock_ai)
+                self.assertEqual(grabbed, 1)
+                self.mock_ai.evaluate_missing_movie.assert_not_called()
+                self.client.grab_release.assert_called_once()
+                self.assertEqual(self.client.grab_release.call_args[1]["guid"], "guid-411-tier1")
+
+    def test_r2_empty_allowed_quality_ids_rejects_tier2(self):
+        """R2: classify_movie_release rejects Tier 2 'Unknown Movie' when allowed_quality_ids is empty."""
+        movie = {
+            "id": 420,
+            "title": "Dune Part Two",
+            "cleanTitle": "duneparttwo",
+            "qualityProfileId": 9,
+        }
+        rel_unknown = {
+            "title": "Dune.II.2024.1080p.WEB-DL",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 15,
+            "customFormatScore": 0,
+            "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
+            "rejections": ["Unknown Movie"],
+        }
+        empty_profiles = [
+            {"id": 9, "name": "All Disallowed", "items": [{"quality": {"id": 3}, "allowed": False}]},
+            {"id": 9, "name": "Empty Items", "items": []},
+        ]
+        for profile in empty_profiles:
+            with self.subTest(profile=profile["name"]):
+                rules = self.client.parse_quality_profile_rules(profile)
+                self.assertEqual(rules["allowed_quality_ids"], set())
+                self.assertEqual(
+                    self.client.classify_movie_release(rel_unknown, movie, quality_profile=profile),
+                    "rejected",
+                )
+
+    async def test_r3_1_malformed_release_fields_do_not_raise(self):
+        """R3.1: malformed string/bool release fields degrade safely without ValueError/TypeError."""
+        now = datetime.now(timezone.utc)
+        released_date = (now - timedelta(days=5)).strftime("%Y-%m-%d")
+
+        movie = {
+            "id": 430,
+            "title": "Dune Part Two",
+            "cleanTitle": "duneparttwo",
+            "year": 2024,
+            "monitored": True,
+            "hasFile": False,
+            "digitalRelease": released_date,
+        }
+        malformed_small = {
+            "guid": "guid-malformed-small",
+            "title": "Dune.II.2024.1080p.WEB-DL",
+            "size": "invalid",
+            "seeders": "N/A",
+            "customFormatScore": "bad",
+            "qualityWeight": "",
+            "approved": False,
+            "protocol": "torrent",
+            "rejections": ["Unknown Movie"],
+            "indexerId": 4,
+        }
+        malformed_tier2_usenet = {
+            "guid": "guid-malformed-tier2",
+            "title": "Dune.II.2024.1080p.WEB-DL",
+            "size": 4 * 1024 * 1024 * 1024,
+            "seeders": "N/A",
+            "customFormatScore": "bad",
+            "qualityWeight": "",
+            "approved": False,
+            "protocol": "usenet",
+            "rejections": ["Unknown Movie"],
+            "indexerId": 4,
+        }
+        malformed_bools = {
+            "guid": "guid-malformed-bools",
+            "title": "Dune.II.2024.1080p.WEB-DL",
+            "size": True,
+            "seeders": False,
+            "customFormatScore": True,
+            "qualityWeight": {},
+            "approved": False,
+            "protocol": "torrent",
+            "rejections": ["Unknown Movie"],
+            "indexerId": 4,
+        }
+
+        self.assertEqual(self.client.classify_movie_release(malformed_small, movie), "rejected")
+        self.assertEqual(self.client.classify_movie_release(malformed_bools, movie), "rejected")
+        self.assertEqual(self.client.classify_movie_release(malformed_tier2_usenet, movie), "tier2_candidate")
+
+        for rel in (malformed_small, malformed_tier2_usenet, malformed_bools):
+            rank = self.client._rank_movie_release(rel)
+            self.assertIsInstance(rank, tuple)
+            self.assertTrue(all(isinstance(x, int) for x in rank))
+
+        self.client.get_all_movies = AsyncMock(return_value=[movie])
+        self.client.get_movie_releases = AsyncMock(
+            return_value=[malformed_small, malformed_bools, malformed_tier2_usenet]
+        )
+        self.client.grab_release = AsyncMock(return_value=True)
+        self.mock_ai.evaluate_missing_movie = AsyncMock(
+            return_value=BackfillPackMatchResult(
+                matched_guid="guid-malformed-tier2",
+                confidence=0.95,
+                reasoning="Matched despite malformed numeric fields.",
+                model_name="MockAI",
+            )
+        )
+
+        grabbed = await self.client.run_missing_movie_search(ai_provider=self.mock_ai)
+        self.assertEqual(grabbed, 1)
+        _, candidates_arg = self.mock_ai.evaluate_missing_movie.call_args[0]
+        self.assertEqual(len(candidates_arg), 1)
+        self.assertEqual(candidates_arg[0]["customFormatScore"], 0)
+        self.assertEqual(candidates_arg[0]["qualityWeight"], 0)
+        self.assertEqual(candidates_arg[0]["seeders"], 0)
+
+    async def test_r3_2_grab_release_handles_httpx_errors_and_continues(self):
+        """R3.2: grab_release catches httpx exceptions, sets _last_grab_error, and run_missing_movie_search continues."""
+        for exc in (
+            httpx.TimeoutException("read timed out"),
+            httpx.ConnectError("connection refused"),
+            httpx.RequestError("network failure"),
+        ):
+            with self.subTest(exc_type=type(exc).__name__):
+                mock_http_client = MagicMock()
+                mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
+                mock_http_client.__aexit__ = AsyncMock(return_value=False)
+                mock_http_client.post = AsyncMock(side_effect=exc)
+
+                with patch("src.radarr.httpx.AsyncClient", return_value=mock_http_client):
+                    ok = await self.client.grab_release(
+                        guid="guid-err",
+                        indexer_id=4,
+                        movie_id=101,
+                        dry_run=False,
+                        title="Failing.Movie.2024.1080p",
+                    )
+                self.assertFalse(ok)
+                self.assertTrue(self.client._last_grab_error)
+
+        # End-to-end: movie 1 grab raises TimeoutException -> recorded as 'failed', movie 2 still grabs
+        now = datetime.now(timezone.utc)
+        released_date = (now - timedelta(days=5)).strftime("%Y-%m-%d")
+        movies_mock = [
+            {
+                "id": 441,
+                "title": "Movie One",
+                "cleanTitle": "movieone",
+                "year": 2024,
+                "monitored": True,
+                "hasFile": False,
+                "digitalRelease": released_date,
+            },
+            {
+                "id": 442,
+                "title": "Movie Two",
+                "cleanTitle": "movietwo",
+                "year": 2024,
+                "monitored": True,
+                "hasFile": False,
+                "digitalRelease": released_date,
+            },
+        ]
+        releases_by_movie = {
+            441: [
+                {
+                    "guid": "guid-441",
+                    "title": "Movie.One.2024.1080p.WEB-DL",
+                    "size": 3 * 1024 * 1024 * 1024,
+                    "approved": True,
+                    "protocol": "torrent",
+                    "seeders": 10,
+                    "rejections": [],
+                    "indexerId": 3,
+                }
+            ],
+            442: [
+                {
+                    "guid": "guid-442",
+                    "title": "Movie.Two.2024.1080p.WEB-DL",
+                    "size": 3 * 1024 * 1024 * 1024,
+                    "approved": True,
+                    "protocol": "torrent",
+                    "seeders": 10,
+                    "rejections": [],
+                    "indexerId": 3,
+                }
+            ],
+        }
+
+        resp_ok = MagicMock()
+        resp_ok.status_code = 201
+        mock_http_client = MagicMock()
+        mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
+        mock_http_client.__aexit__ = AsyncMock(return_value=False)
+        mock_http_client.post = AsyncMock(
+            side_effect=[httpx.TimeoutException("Radarr grab timeout"), resp_ok]
+        )
+
+        self.client._attempted_movie_retry_keys.clear()
+        self.client.get_all_movies = AsyncMock(return_value=movies_mock)
+        self.client.get_movie_releases = AsyncMock(side_effect=lambda mid: releases_by_movie[mid])
+
+        with patch("src.radarr.httpx.AsyncClient", return_value=mock_http_client), \
+             patch.object(metrics, "record_processed_item", wraps=metrics.record_processed_item) as spy_rec:
+            grabbed = await self.client.run_missing_movie_search(ai_provider=self.mock_ai, dry_run=False)
+
+        self.assertEqual(grabbed, 1)
+        recorded_statuses = {c.kwargs["title"]: c.kwargs["status"] for c in spy_rec.call_args_list}
+        self.assertEqual(recorded_statuses.get("Movie One (2024)"), "failed")
+        self.assertEqual(recorded_statuses.get("Movie Two (2024)"), "imported")
+        self.assertEqual(metrics.get_summary()["tasks"]["missing_movie_search"]["state"], "idle")
+
+    def test_r3_3_is_movie_eligible_for_search_naive_now_utc(self):
+        """R3.3: is_movie_eligible_for_search accepts timezone-naive now_utc without TypeError."""
+        naive_now = datetime(2026, 6, 1, 12, 0)
+
+        movie_digital_past = {
+            "id": 451,
+            "title": "Digital Past",
+            "monitored": True,
+            "hasFile": False,
+            "digitalRelease": "2026-05-25T00:00:00Z",
+        }
+        movie_digital_grace = {
+            "id": 452,
+            "title": "Digital Grace",
+            "monitored": True,
+            "hasFile": False,
+            "digitalRelease": "2026-06-01T06:00:00Z",
+        }
+        movie_in_cinemas = {
+            "id": 453,
+            "title": "In Cinemas",
+            "monitored": True,
+            "hasFile": False,
+            "status": "inCinemas",
+            "minimumAvailability": "inCinemas",
+            "isAvailable": True,
+            "inCinemas": "2026-05-20",
+        }
+
+        self.assertTrue(
+            self.client.is_movie_eligible_for_search(movie_digital_past, min_release_delay_days=1, now_utc=naive_now)
+        )
+        self.assertFalse(
+            self.client.is_movie_eligible_for_search(movie_digital_grace, min_release_delay_days=1, now_utc=naive_now)
+        )
+        self.assertTrue(
+            self.client.is_movie_eligible_for_search(movie_in_cinemas, min_release_delay_days=1, now_utc=naive_now)
+        )
+
+    def test_r3_4_invalid_min_custom_format_score_config_handling(self):
+        """R3.4: load_config and update_config_from_dict handle invalid min_custom_format_score safely."""
+        cfg = AppConfig()
+        cfg.radarr.missing_movie_search.min_custom_format_score = -250
+
+        # Invalid values must not raise ValueError and must preserve prior value
+        for invalid_val in ("not-an-int", True, False):
+            with self.subTest(invalid_val=invalid_val):
+                update_config_from_dict(
+                    cfg,
+                    {"radarr": {"missing_movie_search": {"min_custom_format_score": invalid_val}}},
+                )
+                self.assertEqual(cfg.radarr.missing_movie_search.min_custom_format_score, -250)
+
+        # Valid values: 0, -500, "" -> None, None
+        update_config_from_dict(cfg, {"radarr": {"missing_movie_search": {"min_custom_format_score": 0}}})
+        self.assertEqual(cfg.radarr.missing_movie_search.min_custom_format_score, 0)
+
+        update_config_from_dict(cfg, {"radarr": {"missing_movie_search": {"min_custom_format_score": -500}}})
+        self.assertEqual(cfg.radarr.missing_movie_search.min_custom_format_score, -500)
+
+        update_config_from_dict(cfg, {"radarr": {"missing_movie_search": {"min_custom_format_score": ""}}})
+        self.assertIsNone(cfg.radarr.missing_movie_search.min_custom_format_score)
+
+        update_config_from_dict(cfg, {"radarr": {"missing_movie_search": {"min_custom_format_score": -100}}})
+        update_config_from_dict(cfg, {"radarr": {"missing_movie_search": {"min_custom_format_score": None}}})
+        self.assertIsNone(cfg.radarr.missing_movie_search.min_custom_format_score)
+
+        # load_config from YAML with invalid and valid values
+        with tempfile.TemporaryDirectory() as td:
+            for yaml_val, expected in [
+                ('"not-an-int"', None),
+                ("true", None),
+                ("0", 0),
+                ("-500", -500),
+                ('""', None),
+            ]:
+                cfg_file = Path(td) / "cfg.yml"
+                cfg_file.write_text(
+                    f"radarr:\n  missing_movie_search:\n    min_custom_format_score: {yaml_val}\n",
+                    encoding="utf-8",
+                )
+                with patch.dict("os.environ", {}, clear=False):
+                    loaded = load_config(str(cfg_file))
+                self.assertEqual(loaded.radarr.missing_movie_search.min_custom_format_score, expected)
 
 
 if __name__ == "__main__":

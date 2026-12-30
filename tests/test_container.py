@@ -1236,5 +1236,111 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(main_mod, "os"))
         self.assertTrue(callable(main_mod.os.getenv))
 
+    def test_r3_5_collect_settings_payload_nan_fallback(self):
+        """R3.5: collectSettingsPayload() must not use parseInt/parseFloat ?? fallback (NaN is truthy for ??)."""
+        import json
+        import re
+        from src.web import RENDERED_DASHBOARD_HTML
+
+        start_match = re.search(r"function collectSettingsPayload\(\)\s*\{", RENDERED_DASHBOARD_HTML)
+        self.assertIsNotNone(start_match, "collectSettingsPayload() must exist in RENDERED_DASHBOARD_HTML")
+        brace_depth = 0
+        end_idx = None
+        in_quote = None
+        escaped = False
+        for idx in range(start_match.end() - 1, len(RENDERED_DASHBOARD_HTML)):
+            ch = RENDERED_DASHBOARD_HTML[idx]
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quote:
+                escaped = True
+                continue
+            if in_quote:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ("'", '"', "`"):
+                in_quote = ch
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    end_idx = idx + 1
+                    break
+        self.assertIsNotNone(end_idx, "collectSettingsPayload() closing brace not found")
+        fn_body = RENDERED_DASHBOARD_HTML[start_match.start():end_idx]
+
+        # Must not contain buggy `parseInt(...) ??` or `parseFloat(...) ??` patterns
+        self.assertIsNone(
+            re.search(r"parse(?:Int|Float)\([^)]*\)\s*\?\?", fn_body),
+            "collectSettingsPayload() still contains parseInt/parseFloat ?? fallback bug",
+        )
+
+        # Must use Number.isNaN guard for min_release_delay_days and its siblings
+        self.assertIn("Number.isNaN", fn_body)
+        for field_id in (
+            "cfg-radarr-movie-search-delay",
+            "cfg-ai-cooldown",
+            "cfg-sonarr-backfill-missing-days",
+            "cfg-sonarr-ep-retry-delay",
+        ):
+            self.assertIn(field_id, fn_body)
+        self.assertRegex(fn_body, r"min_release_delay_days\s*:\s*parseIntOr\(\s*['\"]cfg-radarr-movie-search-delay['\"]\s*,\s*1\s*\)")
+        self.assertRegex(fn_body, r"ai_cooldown_seconds\s*:\s*parseFloatOr\(\s*['\"]cfg-ai-cooldown['\"]\s*,\s*4(?:\.0)?\s*\)")
+        self.assertRegex(fn_body, r"min_missing_days\s*:\s*parseIntOr\(\s*['\"]cfg-sonarr-backfill-missing-days['\"]\s*,\s*3\s*\)")
+        self.assertRegex(fn_body, r"min_air_delay_hours\s*:\s*parseIntOr\(\s*['\"]cfg-sonarr-ep-retry-delay['\"]\s*,\s*6\s*\)")
+
+        # Behavioral JS evaluation when node is available
+        node_bin = shutil.which("node")
+        if node_bin:
+            js_harness = f"""
+const values = JSON.parse(process.argv[1]);
+const document = {{
+  querySelectorAll: () => [],
+  getElementById: (id) => (id in values ? {{ value: values[id], checked: false }} : null),
+}};
+{fn_body}
+process.stdout.write(JSON.stringify(collectSettingsPayload()));
+"""
+            # 1. Valid '0' must be preserved (not replaced by fallback)
+            zero_inputs = {
+                "cfg-radarr-movie-search-delay": "0",
+                "cfg-ai-cooldown": "0",
+                "cfg-sonarr-backfill-missing-days": "0",
+                "cfg-sonarr-ep-retry-delay": "0",
+            }
+            proc_zero = subprocess.run(
+                [node_bin, "-e", js_harness, json.dumps(zero_inputs)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_zero = json.loads(proc_zero.stdout)
+            self.assertEqual(payload_zero["radarr"]["missing_movie_search"]["min_release_delay_days"], 0)
+            self.assertEqual(payload_zero["general"]["ai_cooldown_seconds"], 0)
+            self.assertEqual(payload_zero["sonarr"]["season_pack_backfill"]["min_missing_days"], 0)
+            self.assertEqual(payload_zero["sonarr"]["missing_episode_retry"]["min_air_delay_hours"], 0)
+
+            # 2. Empty / non-numeric inputs produce NaN -> must fall back to defaults
+            nan_inputs = {
+                "cfg-radarr-movie-search-delay": "",
+                "cfg-ai-cooldown": "abc",
+                "cfg-sonarr-backfill-missing-days": "",
+                "cfg-sonarr-ep-retry-delay": "bad",
+            }
+            proc_nan = subprocess.run(
+                [node_bin, "-e", js_harness, json.dumps(nan_inputs)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload_nan = json.loads(proc_nan.stdout)
+            self.assertEqual(payload_nan["radarr"]["missing_movie_search"]["min_release_delay_days"], 1)
+            self.assertEqual(payload_nan["general"]["ai_cooldown_seconds"], 4)
+            self.assertEqual(payload_nan["sonarr"]["season_pack_backfill"]["min_missing_days"], 3)
+            self.assertEqual(payload_nan["sonarr"]["missing_episode_retry"]["min_air_delay_hours"], 6)
+
 if __name__ == "__main__":
     unittest.main()

@@ -1248,11 +1248,19 @@ class RadarrClient:
             data = await self._get("qualityprofile")
             if not isinstance(data, list):
                 return {}
-            return {
-                int(p["id"]): p
-                for p in data
-                if isinstance(p, dict) and p.get("id") is not None
-            }
+            profiles: Dict[int, Dict[str, Any]] = {}
+            for p in data:
+                if not isinstance(p, dict):
+                    continue
+                raw_id = p.get("id")
+                if raw_id is None or isinstance(raw_id, bool):
+                    continue
+                try:
+                    pid = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                profiles[pid] = p
+            return profiles
         except Exception as e:
             logger.warning(f"  ⚠️ Failed to fetch Radarr quality profiles: {e}")
             return {}
@@ -1337,17 +1345,30 @@ class RadarrClient:
         if not guid or indexer_id is None or not movie_id:
             return False
 
+        if isinstance(indexer_id, bool) or isinstance(movie_id, bool):
+            self._last_grab_error = f"Invalid indexerId/movieId: indexerId={indexer_id!r}, movieId={movie_id!r}"[:200]
+            logger.warning(f"  ⚠️ Force-grab failed for release '{title}': {self._last_grab_error}")
+            return False
+
+        try:
+            coerced_indexer_id = int(indexer_id)
+            coerced_movie_id = int(movie_id)
+        except (TypeError, ValueError) as e:
+            self._last_grab_error = f"Invalid indexerId/movieId ({e})"[:200]
+            logger.warning(f"  ⚠️ Force-grab failed for release '{title}': {self._last_grab_error}")
+            return False
+
         is_dry = self.dry_run if dry_run is None else dry_run
         if is_dry:
             logger.info(
-                f"  [DRY RUN] Would force-grab release '{title}' (GUID: {guid}, Indexer: {indexer_id}, MovieId: {movie_id})"
+                f"  [DRY RUN] Would force-grab release '{title}' (GUID: {guid}, Indexer: {coerced_indexer_id}, MovieId: {coerced_movie_id})"
             )
             return True
 
         payload: Dict[str, Any] = {
             "guid": guid,
-            "indexerId": int(indexer_id),
-            "movieId": int(movie_id),
+            "indexerId": coerced_indexer_id,
+            "movieId": coerced_movie_id,
         }
         if release:
             for field in (
@@ -1365,17 +1386,39 @@ class RadarrClient:
                     payload[field] = val
 
         url = f"{self.base_url}/api/v3/release"
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, headers=self.headers, json=payload)
-            if resp.status_code in (200, 201):
-                logger.info(f"  ✔ Force-grabbed release '{title}' (Indexer: {indexer_id}, MovieId: {movie_id})")
-                return True
-            else:
-                self._last_grab_error = (resp.text or f"HTTP {resp.status_code}")[:200]
-                logger.warning(
-                    f"  ⚠️ Force-grab failed for release '{title}' (HTTP {resp.status_code}): {resp.text}"
-                )
-                return False
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(url, headers=self.headers, json=payload)
+                if resp.status_code in (200, 201):
+                    logger.info(
+                        f"  ✔ Force-grabbed release '{title}' (Indexer: {coerced_indexer_id}, MovieId: {coerced_movie_id})"
+                    )
+                    return True
+                else:
+                    self._last_grab_error = (resp.text or f"HTTP {resp.status_code}")[:200]
+                    logger.warning(
+                        f"  ⚠️ Force-grab failed for release '{title}' (HTTP {resp.status_code}): {resp.text}"
+                    )
+                    return False
+        except Exception as e:
+            resp_obj = getattr(e, "response", None)
+            resp_text = getattr(resp_obj, "text", None) if resp_obj is not None else None
+            err_msg = f"{e}: {resp_text}" if resp_text else str(e)
+            if not err_msg:
+                err_msg = type(e).__name__
+            self._last_grab_error = err_msg[:200]
+            logger.warning(f"  ⚠️ Force-grab error for release '{title}': {self._last_grab_error}")
+            return False
+
+    @staticmethod
+    def _safe_int(val: Any, default: int = 0) -> int:
+        """Safely coerce a value to int, returning default for None, bool, or non-numeric values."""
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
 
     @staticmethod
     def _parse_iso_date(val: Any) -> Optional[datetime]:
@@ -1411,10 +1454,7 @@ class RadarrClient:
         inner = outer.get("quality")
         if not isinstance(inner, dict):
             return 0
-        try:
-            return int(inner.get("id") or 0)
-        except (TypeError, ValueError):
-            return 0
+        return RadarrClient._safe_int(inner.get("id"), 0)
 
     @staticmethod
     def _normalize_rejections(release: Dict[str, Any]) -> List[str]:
@@ -1471,10 +1511,10 @@ class RadarrClient:
             group_rank = rules["quality_group_ranks"].get(cls._extract_quality_id(release), -1)
         else:
             group_rank = 0
-        score = int(release.get("customFormatScore") or 0)
-        qw = int(release.get("qualityWeight") or cls._extract_quality_id(release))
-        seeders = int(release.get("seeders") or 0)
-        size = int(release.get("size") or 0)
+        score = cls._safe_int(release.get("customFormatScore"), 0)
+        qw = cls._safe_int(release.get("qualityWeight"), 0) or cls._extract_quality_id(release)
+        seeders = cls._safe_int(release.get("seeders"), 0)
+        size = cls._safe_int(release.get("size"), 0)
         return (approved_rank, group_rank, score, qw, seeders, size)
 
     @classmethod
@@ -1501,15 +1541,15 @@ class RadarrClient:
                       title-mismatch releases, or rejected by Radarr for any non-title reason.
         """
         title = str(release.get("title") or "").strip()
-        size = int(release.get("size") or 0)
+        size = cls._safe_int(release.get("size"), 0)
         if not title or size < 100 * 1024 * 1024:  # Less than 100MB is likely sample/trailer
             return "rejected"
 
         protocol = str(release.get("protocol") or "").lower()
-        if protocol == "torrent" and min_seeders > 0 and int(release.get("seeders") or 0) < min_seeders:
+        if protocol == "torrent" and min_seeders > 0 and cls._safe_int(release.get("seeders"), 0) < min_seeders:
             return "rejected"
 
-        cf_score = int(release.get("customFormatScore") or 0)
+        cf_score = cls._safe_int(release.get("customFormatScore"), 0)
         if min_custom_format_score is not None and cf_score < min_custom_format_score:
             return "rejected"
 
@@ -1539,18 +1579,22 @@ class RadarrClient:
             # so unchecked formats (e.g. SDTV, DVD, CAM, 2160p) and sub-minimum CF scores
             # cannot slip past Radarr rules via Tier 2 AI.
             rules = cls.parse_quality_profile_rules(quality_profile)
-            if rules is not None:
-                qid = cls._extract_quality_id(release)
-                if rules["allowed_quality_ids"] and qid not in rules["allowed_quality_ids"]:
+            if rules is None:
+                if movie.get("qualityProfileId") is not None:
                     return "rejected"
-                if rules["min_format_score"] is not None:
-                    min_cf = rules["min_format_score"]
-                    # On "Unknown Movie" releases Radarr short-circuits CF evaluation to
-                    # customFormatScore=0 / customFormats=[], so only enforce a positive
-                    # minFormatScore when Radarr actually evaluated CFs.
-                    cfs_evaluated = bool(release.get("customFormats")) or cf_score != 0
-                    if cf_score < min_cf and (min_cf <= 0 or cfs_evaluated):
-                        return "rejected"
+                return "tier2_candidate"
+
+            qid = cls._extract_quality_id(release)
+            if qid not in rules["allowed_quality_ids"]:
+                return "rejected"
+            if rules["min_format_score"] is not None:
+                min_cf = rules["min_format_score"]
+                # On "Unknown Movie" releases Radarr short-circuits CF evaluation to
+                # customFormatScore=0 / customFormats=[], so only enforce a positive
+                # minFormatScore when Radarr actually evaluated CFs.
+                cfs_evaluated = bool(release.get("customFormats")) or cf_score != 0
+                if cf_score < min_cf and (min_cf <= 0 or cfs_evaluated):
+                    return "rejected"
             return "tier2_candidate"
 
         # Rejections were solely existing-file/cutoff related: guard against wrong-movie/sequel false positives
@@ -1583,6 +1627,8 @@ class RadarrClient:
             return False
 
         now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         delay = timedelta(days=max(0, int(min_release_delay_days)))
 
         status = str(movie.get("status") or "").lower()
@@ -1679,7 +1725,7 @@ class RadarrClient:
 
         active_movies: List[Dict[str, Any]] = []
         for m in eligible_movies:
-            mid = m.get("id")
+            mid = self._safe_int(m.get("id"), 0)
             if not mid:
                 continue
             retry_key = f"movie_retry:radarr:{mid}"
@@ -1704,7 +1750,7 @@ class RadarrClient:
 
         grabbed_count = 0
         for m in target_movies:
-            mid = int(m["id"])
+            mid = self._safe_int(m.get("id"), 0)
             title = m.get("title") or f"Movie #{mid}"
             year = m.get("year") or ""
             movie_label = f"{title} ({year})" if year else title
@@ -1712,11 +1758,19 @@ class RadarrClient:
 
             movie_profile: Optional[Dict[str, Any]] = None
             raw_pid = m.get("qualityProfileId")
+            profile_unavailable = False
             if raw_pid is not None:
-                try:
-                    movie_profile = quality_profiles.get(int(raw_pid))
-                except (TypeError, ValueError):
-                    movie_profile = None
+                if not isinstance(raw_pid, bool):
+                    try:
+                        movie_profile = quality_profiles.get(int(raw_pid))
+                    except (TypeError, ValueError):
+                        movie_profile = None
+                if movie_profile is None:
+                    profile_unavailable = True
+                    logger.warning(
+                        f"  ⚠️ Quality profile {raw_pid!r} unavailable for '{movie_label}'; "
+                        "skipping Tier 2 candidates (fail closed)."
+                    )
 
             metrics.update_task_status(
                 "missing_movie_search",
@@ -1784,7 +1838,7 @@ class RadarrClient:
                 logger.info(f"  ✔ Tier 1 match found for '{movie_label}': '{winning_rel.get('title')}'")
 
             # Tier 2 AI matcher fallback
-            elif tier2_candidates and ai_provider:
+            elif tier2_candidates and ai_provider and not profile_unavailable:
                 tier2_candidates.sort(
                     key=lambda r: self._rank_movie_release(r, quality_profile=movie_profile),
                     reverse=True,
@@ -1814,10 +1868,10 @@ class RadarrClient:
                         "title": r.get("title"),
                         "quality": self._extract_quality_name(r) or "Unknown",
                         "languages": self._extract_language_names(r),
-                        "customFormatScore": int(r.get("customFormatScore") or 0),
-                        "qualityWeight": int(r.get("qualityWeight") or 0),
-                        "seeders": int(r.get("seeders") or 0),
-                        "size": int(r.get("size") or 0),
+                        "customFormatScore": self._safe_int(r.get("customFormatScore"), 0),
+                        "qualityWeight": self._safe_int(r.get("qualityWeight"), 0),
+                        "seeders": self._safe_int(r.get("seeders"), 0),
+                        "size": self._safe_int(r.get("size"), 0),
                         "rejections": self._normalize_rejections(r),
                     }
                     for r in tier2_candidates[:25]
