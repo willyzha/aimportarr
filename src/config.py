@@ -69,12 +69,16 @@ class MissingMovieSearchConfig(BaseModel):
     min_release_delay_days: int = 1
     max_movies_per_run: int = 5
     movie_cooldown_days: int = 7
+    min_seeders: int = 1
+    min_custom_format_score: Optional[int] = None
 
     def __init__(self, **kwargs):
         if "cron" not in kwargs and "interval_hours" in kwargs and kwargs["interval_hours"] is not None:
             kwargs["cron"] = interval_hours_to_cron(kwargs["interval_hours"])
         elif "cron" in kwargs and kwargs["cron"]:
             kwargs["cron"] = normalize_cron_expr(str(kwargs["cron"]), fallback="0 3 * * *")
+        if "min_custom_format_score" in kwargs and kwargs["min_custom_format_score"] == "":
+            kwargs["min_custom_format_score"] = None
         super().__init__(**kwargs)
 
 
@@ -269,6 +273,12 @@ def config_to_dict(config: AppConfig) -> Dict[str, Any]:
                 "min_release_delay_days": int(config.radarr.missing_movie_search.min_release_delay_days),
                 "max_movies_per_run": int(config.radarr.missing_movie_search.max_movies_per_run),
                 "movie_cooldown_days": int(config.radarr.missing_movie_search.movie_cooldown_days),
+                "min_seeders": max(0, int(config.radarr.missing_movie_search.min_seeders)),
+                "min_custom_format_score": (
+                    int(config.radarr.missing_movie_search.min_custom_format_score)
+                    if config.radarr.missing_movie_search.min_custom_format_score is not None
+                    else None
+                ),
             },
         },
         "extraction": {
@@ -401,6 +411,14 @@ def update_config_from_dict(config: AppConfig, data: Dict[str, Any]) -> AppConfi
                 config.radarr.missing_movie_search.max_movies_per_run = max(1, int(mms["max_movies_per_run"]))
             if "movie_cooldown_days" in mms and mms["movie_cooldown_days"] is not None:
                 config.radarr.missing_movie_search.movie_cooldown_days = max(1, int(mms["movie_cooldown_days"]))
+            if "min_seeders" in mms and mms["min_seeders"] is not None:
+                config.radarr.missing_movie_search.min_seeders = max(0, int(mms["min_seeders"]))
+            if "min_custom_format_score" in mms:
+                raw_cf = mms["min_custom_format_score"]
+                if raw_cf is None or str(raw_cf).strip() == "":
+                    config.radarr.missing_movie_search.min_custom_format_score = None
+                else:
+                    config.radarr.missing_movie_search.min_custom_format_score = int(raw_cf)
 
     if "extraction" in data and isinstance(data["extraction"], dict):
         ex = data["extraction"]
@@ -615,6 +633,20 @@ def load_config(config_path: Optional[str] = None) -> AppConfig:
             config.radarr.missing_movie_search.movie_cooldown_days = max(1, int(env_rms_cooldown))
         except ValueError:
             pass
+    if (env_rms_seeders := os.getenv("RADARR_MOVIE_SEARCH_MIN_SEEDERS")) is not None and env_rms_seeders.strip() != "":
+        try:
+            config.radarr.missing_movie_search.min_seeders = max(0, int(env_rms_seeders.strip()))
+        except ValueError:
+            pass
+    if (env_rms_cf := os.getenv("RADARR_MOVIE_SEARCH_MIN_CUSTOM_FORMAT_SCORE")) is not None:
+        raw_cf = env_rms_cf.strip()
+        if raw_cf == "":
+            config.radarr.missing_movie_search.min_custom_format_score = None
+        else:
+            try:
+                config.radarr.missing_movie_search.min_custom_format_score = int(raw_cf)
+            except ValueError:
+                pass
 
     # Extraction overrides
     if env_extraction_enabled := os.getenv("EXTRACTION_ENABLED"):

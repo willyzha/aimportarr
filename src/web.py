@@ -2899,6 +2899,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <label class="form-label" for="cfg-radarr-movie-search-cooldown">Movie Cooldown (days)</label>
                 <input type="number" min="1" id="cfg-radarr-movie-search-cooldown" class="form-input" value="7">
               </div>
+              <div class="form-group" style="margin-bottom: 0.5rem;">
+                <label class="form-label" for="cfg-radarr-movie-search-min-seeders">Min Torrent Seeders</label>
+                <input type="number" min="0" id="cfg-radarr-movie-search-min-seeders" class="form-input" value="1">
+                <div class="form-hint" style="font-size:0.75rem;">0 = defer completely to Radarr (Usenet unaffected)</div>
+              </div>
+              <div class="form-group" style="margin-bottom: 0.5rem;">
+                <label class="form-label" for="cfg-radarr-movie-search-min-cf">Min Custom Format Score</label>
+                <input type="number" id="cfg-radarr-movie-search-min-cf" class="form-input" placeholder="Use Radarr profile">
+                <div class="form-hint" style="font-size:0.75rem;">Optional extra floor (blank = defer to Radarr profile)</div>
+              </div>
             </div>
 
             <div style="margin-top: 0.35rem; display: flex; justify-content: flex-end;">
@@ -4854,7 +4864,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             cron: (document.getElementById('cfg-radarr-movie-search-cron')?.value || '').trim() || '0 3 * * *',
             min_release_delay_days: parseInt(document.getElementById('cfg-radarr-movie-search-delay')?.value, 10) ?? 1,
             max_movies_per_run: parseInt(document.getElementById('cfg-radarr-movie-search-max')?.value, 10) || 5,
-            movie_cooldown_days: parseInt(document.getElementById('cfg-radarr-movie-search-cooldown')?.value, 10) || 7
+            movie_cooldown_days: parseInt(document.getElementById('cfg-radarr-movie-search-cooldown')?.value, 10) || 7,
+            min_seeders: (() => {
+              const raw = (document.getElementById('cfg-radarr-movie-search-min-seeders')?.value ?? '').trim();
+              const parsed = parseInt(raw, 10);
+              return Number.isNaN(parsed) ? 1 : Math.max(0, parsed);
+            })(),
+            min_custom_format_score: (() => {
+              const raw = (document.getElementById('cfg-radarr-movie-search-min-cf')?.value ?? '').trim();
+              if (!raw) return null;
+              const parsed = parseInt(raw, 10);
+              return Number.isNaN(parsed) ? null : parsed;
+            })()
           }
         },
         extraction: {
@@ -4996,6 +5017,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('cfg-radarr-movie-search-delay').value = mms.min_release_delay_days ?? 1;
         document.getElementById('cfg-radarr-movie-search-max').value = mms.max_movies_per_run ?? 5;
         document.getElementById('cfg-radarr-movie-search-cooldown').value = mms.movie_cooldown_days ?? 7;
+        const mmsSeedersEl = document.getElementById('cfg-radarr-movie-search-min-seeders');
+        if (mmsSeedersEl) mmsSeedersEl.value = mms.min_seeders ?? 1;
+        const mmsCfEl = document.getElementById('cfg-radarr-movie-search-min-cf');
+        if (mmsCfEl) mmsCfEl.value = (mms.min_custom_format_score !== null && mms.min_custom_format_score !== undefined) ? mms.min_custom_format_score : '';
 
         document.getElementById('cfg-extract-enabled').checked = ex.enabled !== false;
         document.getElementById('cfg-extract-delete').checked = ex.delete_after_import !== false;

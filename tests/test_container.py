@@ -1227,6 +1227,14 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assertIn("Decider / Model", RENDERED_DASHBOARD_HTML)
         self.assertIn("Rule Decision", RENDERED_DASHBOARD_HTML)
         self.assertIn("Packaging Note", RENDERED_DASHBOARD_HTML)
+        self.assertIn('id="cfg-radarr-movie-search-min-seeders"', RENDERED_DASHBOARD_HTML)
+        self.assertIn('id="cfg-radarr-movie-search-min-cf"', RENDERED_DASHBOARD_HTML)
+
+    def test_main_imports_os_for_timezone_startup(self):
+        """Verify src.main imports os so startup timezone lookup never raises NameError."""
+        import src.main as main_mod
+        self.assertTrue(hasattr(main_mod, "os"))
+        self.assertTrue(callable(main_mod.os.getenv))
 
 if __name__ == "__main__":
     unittest.main()

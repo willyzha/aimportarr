@@ -899,8 +899,8 @@ class OllamaProvider(BaseAIProvider):
                 f"Candidate Releases (Batch {chunk_idx + 1}): {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 "Task:\n"
                 "1. Movie Identity: Verify that the candidate release belongs to Target Movie (accounting for aliases, Romaji, Pinyin, English, and foreign titles, or year variations ±1 year).\n"
-                "2. Content Verification: Candidate release MUST be a full movie release. Reject trailers, samples, soundtracks/OST, featurettes, or different movies.\n"
-                "3. If multiple candidates in this batch match Target Movie, pick the one with highest customFormatScore / qualityWeight / seeders.\n"
+                "2. Content Verification: Candidate release MUST be a full movie release. Reject trailers, samples, soundtracks/OST, featurettes, spam/fake releases, or different movies/sequels.\n"
+                "3. Language & Quality: When Target Movie specifies originalLanguage, prefer releases whose languages match originalLanguage (or Multi/Unknown) over unrelated foreign-only dubs; among valid matches, pick the one with highest customFormatScore / qualityWeight / seeders.\n"
                 "4. If none of the candidates in this batch match Target Movie, return matched_guid: null with confidence 0.0.\n\n"
                 f"REQUIRED JSON OUTPUT SCHEMA:\n{target_schema}"
             )

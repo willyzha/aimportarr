@@ -1188,8 +1188,8 @@ class GeminiProvider(BaseAIProvider):
             f"{json.dumps(candidate_releases[:25], ensure_ascii=False, indent=2)}\n\n"
             "Task:\n"
             "1. Movie Identity: Verify that the candidate release belongs to Target Movie (accounting for alternate titles, original foreign titles, Romaji, Chinese Pinyin, translated names, or year variations ±1 year).\n"
-            "2. Content Verification: Candidate release MUST be a full movie release. Reject trailers, samples, soundtracks/OST, featurettes, or different movies.\n"
-            "3. If multiple candidates are valid matches for Target Movie, pick the one with highest customFormatScore / qualityWeight / seeders.\n"
+            "2. Content Verification: Candidate release MUST be a full movie release. Reject trailers, samples, soundtracks/OST, featurettes, spam/fake releases, or different movies/sequels.\n"
+            "3. Language & Quality: When Target Movie specifies originalLanguage, prefer releases whose languages match originalLanguage (or Multi/Unknown) over unrelated foreign-only dubs; among valid matches, pick the one with highest customFormatScore / qualityWeight / seeders.\n"
             "4. If none of the candidates match Target Movie, return matched_guid: null with confidence 0.0.\n\n"
             f"REQUIRED JSON OUTPUT SCHEMA:\n{schema}"
         )

@@ -146,10 +146,11 @@ flowchart TD
 - **Immediate Targeted Fallback (Safety Net)**: If an older episode was pushed out of the 100-result season pool by indexer pagination, AImportarr immediately falls back to a targeted `GET /api/v3/release?episodeId=E` search with a strict **30-second delay** between targeted calls to protect indexers.
 
 ### 3. Missing Movies: Missing Movie Search (Radarr)
-- **Eligibility**: Verified via `is_movie_eligible_for_search()`. The movie must be monitored (`monitored == True`), missing from disk (`hasFile == False`), and its physical or digital release date must be at least `min_release_delay_days` in the past (default: 1 day).
-- **Two-Tier Movie Matching**:
-  - **Tier 1 (0 AI Tokens)**: Approves releases with 0 rejections where Radarr cleanly matches the movie ID, sorted by Custom Format score and seeders.
-  - **Tier 2 (AI Evaluation)**: Evaluates candidate releases that were rejected by Radarr solely for "Unknown Movie" or title mismatch (common with Pinyin titles, international transliterations, roman numerals, or multi-part releases) via `evaluate_missing_movie`.
+- **Availability-Aware Eligibility**: Verified via `is_movie_eligible_for_search()`. The movie must be monitored (`monitored == True`), missing from disk (`hasFile == False`), and available under Radarr's own `minimumAvailability` / `isAvailable` settings plus `min_release_delay_days` (default: 1 day). Movies with `isAvailable == False` or theatrical-only movies under `minimumAvailability: released` are skipped until released, while older `inCinemas`-only released movies (`status == "released"` or `isAvailable == True`) remain eligible.
+- **Radarr-Delegated Two-Tier Movie Matching (Allowlist Model)**:
+  - **Profile Delegation**: Quality profiles, Custom Formats, languages, CAM rules, release profiles, and blocklists are strictly delegated to Radarr—any non-title rejection from Radarr disqualifies the candidate. Optional client-side thresholds (`min_seeders`, default `1`; `min_custom_format_score`, default `null`) provide generic floors without hardcoded regexes.
+  - **Tier 1 (0 AI Tokens)**: Approves releases accepted by Radarr (`approved == True`, no rejections), ranked by approval, Custom Format score, quality weight, seeders, and size.
+  - **Tier 2 (AI Evaluation)**: Evaluates candidate releases rejected by Radarr **solely** for title-matching failures (`"Unknown Movie"`, `"not matched to any movie"`, etc., with zero profile/quality/CF/language rejections), sorted by rank before taking the top 25 for `evaluate_missing_movie`.
 - **Per-Movie Cooldown**: Each searched movie enters a cooldown (`movie_cooldown_days`, default: 7 days) to prevent repeated tracker hits if no acceptable releases are currently available (resettable in the Web UI via Retry).
 
 ### 4. Stalled Public Torrent Cleaner (Optional)
@@ -211,6 +212,8 @@ All settings can be configured in `/config/config.yml` (see [`config.example.yml
 | `radarr.missing_movie_search.min_release_delay_days` | `RADARR_MOVIE_SEARCH_MIN_RELEASE_DELAY_DAYS` | `1` | Post-release grace period in days after physical/digital release before searching. |
 | `radarr.missing_movie_search.max_movies_per_run` | `RADARR_MOVIE_SEARCH_MAX_MOVIES_PER_RUN` | `5` | Maximum number of missing movies queried per scheduled run. |
 | `radarr.missing_movie_search.movie_cooldown_days` | `RADARR_MOVIE_SEARCH_COOLDOWN_DAYS` | `7` | Per-movie cooldown in days before re-searching the same movie (resettable via UI Retry). |
+| `radarr.missing_movie_search.min_seeders` | `RADARR_MOVIE_SEARCH_MIN_SEEDERS` | `1` | Minimum torrent seeders required (`0` defers completely to Radarr; Usenet unaffected). |
+| `radarr.missing_movie_search.min_custom_format_score` | `RADARR_MOVIE_SEARCH_MIN_CUSTOM_FORMAT_SCORE` | `null` | Optional client-side minimum Custom Format score floor (`null` defers to Radarr's Quality Profile). |
 | `extraction.enabled` | `EXTRACTION_ENABLED` | `true` | Enable archive inspection & staging extraction. |
 | `extraction.delete_after_import` | `EXTRACTION_DELETE_AFTER_IMPORT` | `true` | Clean up extracted staging folder once imported. |
 | `extraction.staging_suffix` | `EXTRACTION_STAGING_SUFFIX` | `_extracted` | Suffix for temporary staging extraction directories. |

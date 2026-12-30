@@ -33,51 +33,19 @@ from .metrics import metrics
 
 logger = logging.getLogger("aimportarr.radarr")
 
-MIN_MOVIE_TORRENT_SEEDERS = 3
-CAM_THEATRICAL_MIN_DELAY_DAYS = 7
-CAM_THEATRICAL_MAX_AGE_DAYS = 180
-CAM_QUALITY_NAMES = {"cam", "telesync", "telecine"}
-DISALLOWED_FALLBACK_QUALITY_NAMES = {
-    "dvd",
-    "dvd-r",
-    "sdtv",
-    "webdl-480p",
-    "webrip-480p",
-    "bluray-480p",
-    "bluray-576p",
-    "workprint",
-    "br-disk",
-    "regional",
-    "dvdscr",
-}
-HARDCODED_SUB_RE = re.compile(r"\b(hc|korsub|hardsub|hardcoded)\b", re.IGNORECASE)
-CAM_TITLE_RE = re.compile(r"\b(cam|camrip|hdcam|ts|telesync|hdts|tc|telecine)\b", re.IGNORECASE)
-SPAM_TITLE_RE = re.compile(r"\b(1xbet|read[ ._-]+note)\b", re.IGNORECASE)
-FAKE_HDTV_PRE_DIGITAL_RE = re.compile(r"\b1080p\s+hd\s+h264\s+ethe", re.IGNORECASE)
-EXPLICIT_BR_DUB_RE = re.compile(r"\b(pt[-_ ]?br|dublado)\b", re.IGNORECASE)
-BRACKET_DUB_RE = re.compile(r"\[[^\]]*\bdub\b[^\]]*\]", re.IGNORECASE)
-FOREIGN_DUB_TOKEN_RE = re.compile(
-    r"\b(latino|french|truefrench|vff|vfq|german|deutsch|spanish|castellano|russian|hindi|italian|ita|turkish|polish)\b",
-    re.IGNORECASE,
+EXISTING_FILE_MOVIE_REJECTION_PATTERNS = (
+    "existing file on disk",
+    "not an upgrade",
+    "not a custom format upgrade",
+    "cutoff already met",
+    "existing file meets cutoff",
 )
-HARD_MOVIE_RELEASE_DISQUALIFIER_PATTERNS = (
-    "hardcoded sub",
-    "language",
-    "blocklist",
-    "blacklist",
-    "maximum size",
-    "minimum size",
-    "greater than maximum",
-    "smaller than minimum",
-    "not enough seeders",
-    "required terms",
-    "ignored terms",
-    "sample",
-    "workprint",
-    "br-disk",
-    "dvd",
-    "sdtv",
-    "480p",
+
+TITLE_MISMATCH_MOVIE_REJECTION_PATTERNS = (
+    "unknown movie",
+    "no movie",
+    "not matched to any movie",
+    "unable to parse",
 )
 
 
@@ -1347,147 +1315,134 @@ class RadarrClient:
         except Exception:
             return None
 
-    @classmethod
-    def _is_recent_theatrical_awaiting_digital(
-        cls,
-        movie: Dict[str, Any],
-        now_utc: Optional[datetime] = None,
-        cam_delay_days: int = CAM_THEATRICAL_MIN_DELAY_DAYS,
-        max_age_days: int = CAM_THEATRICAL_MAX_AGE_DAYS,
-    ) -> bool:
-        """Return True iff the movie is in a recent theatrical window awaiting digital/physical release."""
-        now = now_utc or datetime.now(timezone.utc)
-        for field in ("digitalRelease", "physicalRelease"):
-            home_dt = cls._parse_iso_date(movie.get(field))
-            if home_dt and now >= home_dt:
-                return False
-
-        cinema_dt = cls._parse_iso_date(movie.get("inCinemas"))
-        if not cinema_dt:
-            return False
-
-        earliest = cinema_dt + timedelta(days=max(0, cam_delay_days))
-        latest = cinema_dt + timedelta(days=max(0, max_age_days))
-        return earliest <= now <= latest
+    @staticmethod
+    def _extract_quality_name(release: Dict[str, Any]) -> str:
+        """Safely extract the nested quality name from a Radarr release payload."""
+        outer = release.get("quality")
+        if not isinstance(outer, dict):
+            return ""
+        inner = outer.get("quality")
+        if not isinstance(inner, dict):
+            return ""
+        name = inner.get("name")
+        return str(name).strip() if name else ""
 
     @staticmethod
-    def _rank_movie_release(release: Dict[str, Any]) -> Tuple[int, int, int, int, int, int]:
-        """Rank approved releases and non-CAM releases above fallbacks, then by CF score, quality, seeders, and size."""
-        title = (release.get("title") or "").strip()
-        q_name = ((release.get("quality") or {}).get("quality") or {}).get("name", "").lower()
-        is_cam = q_name in CAM_QUALITY_NAMES or bool(CAM_TITLE_RE.search(title))
+    def _extract_quality_id(release: Dict[str, Any]) -> int:
+        """Safely extract the nested quality id from a Radarr release payload."""
+        outer = release.get("quality")
+        if not isinstance(outer, dict):
+            return 0
+        inner = outer.get("quality")
+        if not isinstance(inner, dict):
+            return 0
+        try:
+            return int(inner.get("id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _normalize_rejections(release: Dict[str, Any]) -> List[str]:
+        """Safely normalize Radarr rejection entries (strings or dicts) into lowercase non-empty strings."""
+        raw = release.get("rejections") or []
+        if not isinstance(raw, list):
+            return []
+        result: List[str] = []
+        for r in raw:
+            if isinstance(r, dict):
+                text = str(r.get("reason") or "").strip().lower()
+            elif r is not None:
+                text = str(r).strip().lower()
+            else:
+                text = ""
+            if text:
+                result.append(text)
+        return result
+
+    @staticmethod
+    def _extract_language_names(release: Dict[str, Any]) -> List[str]:
+        """Safely extract non-empty language names from a Radarr release payload."""
+        raw = release.get("languages") or []
+        if not isinstance(raw, list):
+            return []
+        names: List[str] = []
+        for lang in raw:
+            if isinstance(lang, dict):
+                name = str(lang.get("name") or "").strip()
+            elif lang is not None:
+                name = str(lang).strip()
+            else:
+                name = ""
+            if name:
+                names.append(name)
+        return names
+
+    @classmethod
+    def _rank_movie_release(cls, release: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
+        """Rank Radarr-approved releases first, then by customFormatScore, qualityWeight, seeders, and size."""
         approved_rank = 1 if release.get("approved") else 0
-        non_cam_rank = 0 if is_cam else 1
         score = int(release.get("customFormatScore") or 0)
-        qw = int(release.get("qualityWeight") or (release.get("quality", {}).get("quality", {}).get("id") or 0))
+        qw = int(release.get("qualityWeight") or cls._extract_quality_id(release))
         seeders = int(release.get("seeders") or 0)
         size = int(release.get("size") or 0)
-        return (approved_rank, non_cam_rank, score, qw, seeders, size)
+        return (approved_rank, score, qw, seeders, size)
 
-    @staticmethod
-    def classify_movie_release(release: Dict[str, Any], movie: Dict[str, Any]) -> str:
+    @classmethod
+    def classify_movie_release(
+        cls,
+        release: Dict[str, Any],
+        movie: Dict[str, Any],
+        min_seeders: int = 1,
+        min_custom_format_score: Optional[int] = None,
+    ) -> str:
         """
-        Classify a Radarr release candidate into:
-        - 'rejected': obvious junk, 0 bytes, low seeders, spam, hardcoded subs, foreign dub,
-                      disallowed DVD/SDTV/480p fallback, or CAM outside theatrical window.
-        - 'tier1_eligible': approved by Radarr or rejected solely by quality/upgrade rules
-                            (or CAM-not-wanted during theatrical window) with clean title match.
-        - 'tier2_candidate': potential match rejected by Radarr (unknown movie, alias, foreign title)
-                             that passed all hard guardrails.
+        Classify a Radarr release candidate using an allowlist-only model that defers
+        quality, custom format, language, release-profile, and availability rules to Radarr:
+        - 'tier1_eligible': Approved by Radarr (or rejected solely due to existing-file
+                            quality/cutoff rules with a clean title match and no extra sequel token).
+        - 'tier2_candidate': Rejected solely for title-matching issues (e.g. 'Unknown Movie')
+                             with zero profile/quality/language/CF/seeder/blocklist rejections.
+        - 'rejected': Empty title, <100MB sample/trailer, below configured min_seeders or
+                      min_custom_format_score, or rejected by Radarr for any non-title reason.
         """
-        title = (release.get("title") or "").strip()
+        title = str(release.get("title") or "").strip()
         size = int(release.get("size") or 0)
         if not title or size < 100 * 1024 * 1024:  # Less than 100MB is likely sample/trailer
             return "rejected"
 
-        protocol = (release.get("protocol") or "").lower()
-        if protocol == "torrent" and int(release.get("seeders") or 0) < MIN_MOVIE_TORRENT_SEEDERS:
+        protocol = str(release.get("protocol") or "").lower()
+        if protocol == "torrent" and min_seeders > 0 and int(release.get("seeders") or 0) < min_seeders:
             return "rejected"
 
         cf_score = int(release.get("customFormatScore") or 0)
-        if cf_score <= -1000:
+        if min_custom_format_score is not None and cf_score < min_custom_format_score:
             return "rejected"
 
-        if HARDCODED_SUB_RE.search(title) or SPAM_TITLE_RE.search(title):
-            return "rejected"
-
-        orig_lang_obj = movie.get("originalLanguage")
-        orig_lang = (orig_lang_obj.get("name") if isinstance(orig_lang_obj, dict) else "").strip().lower()
-        rel_langs = release.get("languages")
-        if orig_lang and isinstance(rel_langs, list) and rel_langs:
-            lang_names = [
-                (l.get("name") if isinstance(l, dict) else str(l)).strip().lower()
-                for l in rel_langs
-                if l
-            ]
-            lang_names = [n for n in lang_names if n]
-            if lang_names and not any(n in ("unknown", "any", orig_lang) for n in lang_names):
-                return "rejected"
-
-        if orig_lang and orig_lang != "portuguese" and EXPLICIT_BR_DUB_RE.search(title):
-            return "rejected"
-        if orig_lang and BRACKET_DUB_RE.search(title):
-            bracket_text = " ".join(BRACKET_DUB_RE.findall(title))
-            if orig_lang not in bracket_text.lower() and (
-                EXPLICIT_BR_DUB_RE.search(bracket_text) or FOREIGN_DUB_TOKEN_RE.search(bracket_text)
-            ):
-                return "rejected"
-
+        rejections = cls._normalize_rejections(release)
         is_approved = bool(release.get("approved"))
-        q_name = ((release.get("quality") or {}).get("quality") or {}).get("name", "").lower()
-        is_cam = q_name in CAM_QUALITY_NAMES or bool(CAM_TITLE_RE.search(title))
-        is_theatrical_window = RadarrClient._is_recent_theatrical_awaiting_digital(movie)
 
-        if is_cam and not is_theatrical_window:
-            return "rejected"
-
-        if is_theatrical_window and q_name == "hdtv-1080p":
-            if FAKE_HDTV_PRE_DIGITAL_RE.search(title):
-                return "rejected"
-            if not is_approved and cf_score <= 0:
-                return "rejected"
-
-        if not is_approved and q_name in DISALLOWED_FALLBACK_QUALITY_NAMES:
-            return "rejected"
-
-        raw_rejections = release.get("rejections") or []
-        rejections = [
-            (r.get("reason", "") if isinstance(r, dict) else str(r)).strip().lower()
-            for r in raw_rejections
-            if r
-        ]
-
-        for r_low in rejections:
-            is_cam_profile_rej = is_cam and is_theatrical_window and "not wanted in profile" in r_low
-            if is_cam_profile_rej:
-                continue
-            if any(h in r_low for h in HARD_MOVIE_RELEASE_DISQUALIFIER_PATTERNS):
-                return "rejected"
-            if "not wanted in profile" in r_low:
-                return "rejected"
-
-        if is_approved:
+        if is_approved and not rejections:
             return "tier1_eligible"
 
-        # Check if rejections are ONLY quality/upgrade related (or CAM-not-wanted during theatrical window)
-        only_quality_rejections = bool(rejections) and all(
-            (
-                (is_cam and is_theatrical_window and "not wanted in profile" in r)
-                or any(
-                    kw in r
-                    for kw in (
-                        "existing file on disk",
-                        "custom format",
-                        "quality",
-                        "upgrade",
-                        "cutoff",
-                    )
-                )
-            )
-            for r in rejections
-        )
-        movie_title = (movie.get("title") or "").lower()
-        clean_title = (movie.get("cleanTitle") or "").lower()
+        if not rejections:
+            return "rejected"
+
+        has_title_mismatch = False
+        for r_low in rejections:
+            is_title_mismatch = any(p in r_low for p in TITLE_MISMATCH_MOVIE_REJECTION_PATTERNS)
+            is_existing_quality = any(p in r_low for p in EXISTING_FILE_MOVIE_REJECTION_PATTERNS)
+            if is_title_mismatch:
+                has_title_mismatch = True
+            elif not is_existing_quality:
+                # Respect all other Radarr rejections (profile, quality, CF, language, blocklist, seeders, size, etc.)
+                return "rejected"
+
+        if has_title_mismatch:
+            return "tier2_candidate"
+
+        # Rejections were solely existing-file/cutoff related: guard against wrong-movie/sequel false positives
+        movie_title = str(movie.get("title") or "").lower()
+        clean_title = str(movie.get("cleanTitle") or "").lower()
         title_lower = title.lower()
 
         is_clean_title = is_plausible_title_match(title, movie_title, [clean_title] if clean_title else None)
@@ -1496,7 +1451,7 @@ class RadarrClient:
         movie_lower_tokens = set(re.findall(r"[a-z0-9]+", movie_title))
         has_extra_sequel = bool((rel_lower_tokens & sequel_tokens) - (movie_lower_tokens & sequel_tokens))
 
-        if only_quality_rejections and is_clean_title and not has_extra_sequel:
+        if is_clean_title and not has_extra_sequel:
             return "tier1_eligible"
 
         return "tier2_candidate"
@@ -1505,17 +1460,27 @@ class RadarrClient:
     def is_movie_eligible_for_search(
         movie: Dict[str, Any],
         min_release_delay_days: int = 1,
-        cam_delay_days: int = CAM_THEATRICAL_MIN_DELAY_DAYS,
+        now_utc: Optional[datetime] = None,
     ) -> bool:
-        """Determine if a movie is monitored, missing from disk, and released past the grace period."""
+        """
+        Determine if a movie is monitored, missing from disk, and available for search
+        according to Radarr's minimumAvailability / isAvailable and release dates plus grace delay.
+        """
         if not movie.get("monitored") or movie.get("hasFile"):
             return False
 
-        status = str(movie.get("status") or "").lower()
-        is_available = bool(movie.get("isAvailable"))
+        now = now_utc or datetime.now(timezone.utc)
+        delay = timedelta(days=max(0, int(min_release_delay_days)))
 
-        now = datetime.now(timezone.utc)
-        delay = timedelta(days=max(0, min_release_delay_days))
+        status = str(movie.get("status") or "").lower()
+        min_avail = str(movie.get("minimumAvailability") or "").lower()
+        is_available = movie.get("isAvailable")
+
+        # If Radarr explicitly reports the movie is not yet available under its
+        # configured minimumAvailability (or Availability Delay), defer to Radarr.
+        if is_available is False:
+            return False
+
         home_dates = [
             dt for dt in (
                 RadarrClient._parse_iso_date(movie.get("digitalRelease")),
@@ -1525,21 +1490,34 @@ class RadarrClient:
         ]
         cinema_dt = RadarrClient._parse_iso_date(movie.get("inCinemas"))
 
-        if home_dates and now >= (min(home_dates) + delay):
-            return True
-
-        if RadarrClient._is_recent_theatrical_awaiting_digital(
-            movie,
-            now_utc=now,
-            cam_delay_days=cam_delay_days,
-        ):
-            return True
-
-        if home_dates or cinema_dt is not None:
+        # 1. Digital/physical home release dates satisfy all availability modes once past grace delay.
+        if home_dates:
+            if now >= (min(home_dates) + delay):
+                return True
+            if min_avail == "announced":
+                return True
+            if min_avail == "incinemas":
+                if cinema_dt is not None:
+                    return now >= (cinema_dt + delay)
+                return bool(is_available)
             return False
 
-        # If no explicit dates, fallback to status
-        return is_available or status == "released"
+        # 2. Only inCinemas date is present (no digital/physical dates in metadata).
+        if cinema_dt is not None:
+            if min_avail == "announced":
+                return True
+            if min_avail == "incinemas":
+                return now >= (cinema_dt + delay)
+            # Default / minimumAvailability == "released":
+            # Wait for release; allow once Radarr marks status == "released" or isAvailable == True.
+            if status == "released" or is_available is True:
+                return now >= (cinema_dt + delay)
+            return False
+
+        # 3. No explicit dates — fall back to Radarr availability/status flags.
+        if min_avail == "announced":
+            return True
+        return bool(is_available) or status == "released"
 
     async def run_missing_movie_search(
         self,
@@ -1651,7 +1629,12 @@ class RadarrClient:
             tier1_candidates = []
             tier2_candidates = []
             for rel in releases:
-                cls = self.classify_movie_release(rel, m)
+                cls = self.classify_movie_release(
+                    rel,
+                    m,
+                    min_seeders=self.missing_movie_config.min_seeders,
+                    min_custom_format_score=self.missing_movie_config.min_custom_format_score,
+                )
                 if cls == "tier1_eligible":
                     tier1_candidates.append(rel)
                 elif cls == "tier2_candidate":
@@ -1673,23 +1656,37 @@ class RadarrClient:
 
             # Tier 2 AI matcher fallback
             elif tier2_candidates and ai_provider:
+                tier2_candidates.sort(key=self._rank_movie_release, reverse=True)
                 logger.info(f"  🤖 Evaluating {len(tier2_candidates)} rejected candidate(s) for '{movie_label}' with AI...")
+                orig_lang_obj = m.get("originalLanguage")
+                orig_lang_name = (
+                    str(orig_lang_obj.get("name") or "").strip()
+                    if isinstance(orig_lang_obj, dict)
+                    else ""
+                )
                 movie_info = {
                     "id": mid,
                     "title": title,
                     "originalTitle": m.get("originalTitle"),
+                    "originalLanguage": orig_lang_name or None,
                     "year": year,
-                    "aliases": [a.get("title") for a in (m.get("alternateTitles") or []) if a.get("title")],
+                    "aliases": [
+                        a.get("title")
+                        for a in (m.get("alternateTitles") or [])
+                        if isinstance(a, dict) and a.get("title")
+                    ],
                 }
                 compact_candidates = [
                     {
                         "guid": r.get("guid"),
                         "title": r.get("title"),
-                        "quality": r.get("quality", {}).get("quality", {}).get("name", "Unknown"),
-                        "customFormatScore": r.get("customFormatScore", 0),
-                        "qualityWeight": r.get("qualityWeight", 0),
-                        "seeders": r.get("seeders", 0),
-                        "size": r.get("size", 0),
+                        "quality": self._extract_quality_name(r) or "Unknown",
+                        "languages": self._extract_language_names(r),
+                        "customFormatScore": int(r.get("customFormatScore") or 0),
+                        "qualityWeight": int(r.get("qualityWeight") or 0),
+                        "seeders": int(r.get("seeders") or 0),
+                        "size": int(r.get("size") or 0),
+                        "rejections": self._normalize_rejections(r),
                     }
                     for r in tier2_candidates[:25]
                 ]

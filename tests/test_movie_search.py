@@ -40,6 +40,8 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         cfg.radarr.missing_movie_search.min_release_delay_days = 2
         cfg.radarr.missing_movie_search.max_movies_per_run = 10
         cfg.radarr.missing_movie_search.movie_cooldown_days = 14
+        cfg.radarr.missing_movie_search.min_seeders = 3
+        cfg.radarr.missing_movie_search.min_custom_format_score = -500
 
         d = config_to_dict(cfg)
         self.assertTrue(d["radarr"]["missing_movie_search"]["enabled"])
@@ -47,6 +49,8 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d["radarr"]["missing_movie_search"]["min_release_delay_days"], 2)
         self.assertEqual(d["radarr"]["missing_movie_search"]["max_movies_per_run"], 10)
         self.assertEqual(d["radarr"]["missing_movie_search"]["movie_cooldown_days"], 14)
+        self.assertEqual(d["radarr"]["missing_movie_search"]["min_seeders"], 3)
+        self.assertEqual(d["radarr"]["missing_movie_search"]["min_custom_format_score"], -500)
 
         # Test update_config_from_dict
         update_config_from_dict(cfg, {
@@ -55,12 +59,16 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
                     "enabled": False,
                     "cron": "0 5 * * *",
                     "max_movies_per_run": 3,
+                    "min_seeders": 0,
+                    "min_custom_format_score": "",
                 }
             }
         })
         self.assertFalse(cfg.radarr.missing_movie_search.enabled)
         self.assertEqual(cfg.radarr.missing_movie_search.cron, "0 5 * * *")
         self.assertEqual(cfg.radarr.missing_movie_search.max_movies_per_run, 3)
+        self.assertEqual(cfg.radarr.missing_movie_search.min_seeders, 0)
+        self.assertIsNone(cfg.radarr.missing_movie_search.min_custom_format_score)
 
     def test_is_movie_eligible_for_search(self):
         now = datetime.now(timezone.utc)
@@ -95,156 +103,177 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertFalse(self.client.is_movie_eligible_for_search(movie_future, min_release_delay_days=1))
 
-        # 5. Recent theatrical movie (inCinemas 10d ago, no digital release) -> eligible
+        # 5. In-cinemas movie with minimumAvailability="released" (isAvailable=False) -> ineligible
         ten_days_ago = (now - timedelta(days=10)).strftime("%Y-%m-%d")
-        movie_theatrical = {
+        movie_theatrical_unreleased = {
             "id": 103,
             "title": "Theatrical Movie",
             "monitored": True,
             "hasFile": False,
+            "status": "inCinemas",
+            "minimumAvailability": "released",
+            "isAvailable": False,
             "inCinemas": ten_days_ago,
         }
-        self.assertTrue(self.client.is_movie_eligible_for_search(movie_theatrical, min_release_delay_days=1))
+        self.assertFalse(self.client.is_movie_eligible_for_search(movie_theatrical_unreleased, min_release_delay_days=1))
 
-        # 6. Brand-new theatrical movie (inCinemas 2d ago, < 7d CAM delay) -> ineligible
-        two_days_ago = (now - timedelta(days=2)).strftime("%Y-%m-%d")
-        movie_too_new = {**movie_theatrical, "id": 104, "inCinemas": two_days_ago}
-        self.assertFalse(self.client.is_movie_eligible_for_search(movie_too_new, min_release_delay_days=1))
+        # 6. In-cinemas movie with minimumAvailability="inCinemas" (user opted in via Radarr) -> eligible past delay
+        movie_theatrical_opted_in = {
+            **movie_theatrical_unreleased,
+            "id": 104,
+            "minimumAvailability": "inCinemas",
+            "isAvailable": True,
+        }
+        self.assertTrue(self.client.is_movie_eligible_for_search(movie_theatrical_opted_in, min_release_delay_days=1))
 
-    def test_cam_and_quality_guardrails(self):
-        now = datetime.now(timezone.utc)
-        in_cinemas_10d = (now - timedelta(days=10)).strftime("%Y-%m-%d")
-        digital_2d = (now - timedelta(days=2)).strftime("%Y-%m-%d")
+        # 7. In-cinemas movie with future digitalRelease & minimumAvailability="inCinemas" -> eligible past inCinemas delay
+        movie_theatrical_future_digital = {
+            **movie_theatrical_opted_in,
+            "id": 105,
+            "digitalRelease": future,
+        }
+        self.assertTrue(self.client.is_movie_eligible_for_search(movie_theatrical_future_digital, min_release_delay_days=1))
 
-        theatrical_movie = {
+        # 8. Older inCinemas-only movie (>180d ago, no digital/physical dates, status="released") -> eligible
+        old_cinema = (now - timedelta(days=400)).strftime("%Y-%m-%d")
+        movie_old_cinema_only = {
+            "id": 106,
+            "title": "Older Cinema Only Movie",
+            "monitored": True,
+            "hasFile": False,
+            "status": "released",
+            "minimumAvailability": "released",
+            "isAvailable": True,
+            "inCinemas": old_cinema,
+        }
+        self.assertTrue(self.client.is_movie_eligible_for_search(movie_old_cinema_only, min_release_delay_days=1))
+
+        # 9. Brand-new digital release within grace period (6h ago, 1d delay) -> ineligible
+        six_hours_ago = (now - timedelta(hours=6)).isoformat()
+        movie_in_grace = {
+            "id": 107,
+            "title": "Fresh Digital Release",
+            "monitored": True,
+            "hasFile": False,
+            "status": "released",
+            "minimumAvailability": "released",
+            "isAvailable": True,
+            "digitalRelease": six_hours_ago,
+        }
+        self.assertFalse(self.client.is_movie_eligible_for_search(movie_in_grace, min_release_delay_days=1))
+
+        # 10. minimumAvailability="announced" -> eligible even without release dates
+        movie_announced = {
+            "id": 108,
+            "title": "Announced Movie",
+            "monitored": True,
+            "hasFile": False,
+            "status": "announced",
+            "minimumAvailability": "announced",
+            "isAvailable": True,
+        }
+        self.assertTrue(self.client.is_movie_eligible_for_search(movie_announced, min_release_delay_days=1))
+
+    def test_radarr_delegated_allowlist_and_generic_thresholds(self):
+        movie = {
             "id": 201,
             "title": "Wildwood",
             "cleanTitle": "wildwood",
             "originalLanguage": {"name": "English"},
-            "inCinemas": in_cinemas_10d,
+            "digitalRelease": "2026-01-01",
         }
-
-        # Clean original-language CAM with >= 3 seeders during theatrical window -> tier1_eligible
-        rel_cam_ok = {
-            "title": "Wildwood.2026.1080p.HDCAM.ENG.x264-GROUP",
-            "size": 2 * 1024 * 1024 * 1024,
-            "approved": False,
+        base_rel = {
+            "title": "Wildwood.2026.1080p.WEB-DL.x264-GROUP",
+            "size": 3 * 1024 * 1024 * 1024,
+            "approved": True,
             "protocol": "torrent",
             "seeders": 5,
             "customFormatScore": 0,
-            "quality": {"quality": {"name": "CAM"}},
-            "languages": [{"name": "English"}],
-            "rejections": ["CAM is not wanted in profile"],
-        }
-        self.assertEqual(self.client.classify_movie_release(rel_cam_ok, theatrical_movie), "tier1_eligible")
-
-        # CAM for a movie whose digital release is already out -> rejected
-        digital_movie = {**theatrical_movie, "digitalRelease": digital_2d}
-        self.assertEqual(self.client.classify_movie_release(rel_cam_ok, digital_movie), "rejected")
-
-        # Low-seeder torrent (seeders=1) -> rejected
-        rel_low_seed = {**rel_cam_ok, "seeders": 1}
-        self.assertEqual(self.client.classify_movie_release(rel_low_seed, theatrical_movie), "rejected")
-
-        # Negative CF score (-10000) -> rejected
-        rel_bad_cf = {**rel_cam_ok, "customFormatScore": -10000}
-        self.assertEqual(self.client.classify_movie_release(rel_bad_cf, theatrical_movie), "rejected")
-
-        # Fake pre-digital HDTV spam -> rejected
-        rel_fake_hdtv = {
-            "title": "Wildwood 2026 1080p HD h264 ETHEL",
-            "size": 2 * 1024 * 1024 * 1024,
-            "approved": True,
-            "protocol": "torrent",
-            "seeders": 10,
-            "customFormatScore": 0,
-            "quality": {"quality": {"name": "HDTV-1080p"}},
+            "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
             "languages": [{"name": "English"}],
             "rejections": [],
         }
-        self.assertEqual(self.client.classify_movie_release(rel_fake_hdtv, theatrical_movie), "rejected")
 
-        # Old movie DVD fallback loop ("Behind the Planet of the Apes") -> rejected
-        old_movie = {
-            "id": 202,
-            "title": "Behind the Planet of the Apes",
-            "cleanTitle": "behindtheplanetoftheapes",
-            "originalLanguage": {"name": "English"},
-            "digitalRelease": "1999-01-01",
-        }
-        rel_dvd = {
-            "title": "Behind the Planet of the Apes (1998) DvDrip",
-            "size": 700 * 1024 * 1024,
-            "approved": False,
-            "protocol": "torrent",
-            "seeders": 5,
-            "customFormatScore": 0,
-            "quality": {"quality": {"name": "DVD"}},
-            "languages": [{"name": "English"}],
-            "rejections": ["DVD is not wanted in profile"],
-        }
-        self.assertEqual(self.client.classify_movie_release(rel_dvd, old_movie), "rejected")
+        # 1. Strict Radarr delegation: any non-title Radarr rejection disqualifies the candidate
+        non_title_rejections = [
+            ["DVD is not wanted in profile"],
+            ["CAM is not wanted in profile"],
+            ["Hardcoded subtitles not wanted"],
+            ["French is not wanted in profile"],
+            ["Custom Formats x265-HD have score -10000 below Radarr's minimum of 0"],
+            ["Release is blocklisted"],
+            ["Not enough seeders"],
+            ["Movie is not available yet"],
+            ["Unknown Movie", "DVD is not wanted in profile"],
+            [{"reason": "CAM is not wanted in profile"}],
+        ]
+        for rej_list in non_title_rejections:
+            rel_rej = {**base_rel, "approved": False, "rejections": rej_list}
+            self.assertEqual(
+                self.client.classify_movie_release(rel_rej, movie),
+                "rejected",
+                f"Expected rejected for Radarr rejections={rej_list!r}",
+            )
 
-        # Hardcoded-sub / foreign-dub release ("Dune Part Three 1080p HC DCPRip [PT-BR Dub]") -> rejected
-        dune_three = {
-            "id": 203,
-            "title": "Dune: Part Three",
-            "cleanTitle": "dunepartthree",
-            "originalLanguage": {"name": "English"},
-            "inCinemas": in_cinemas_10d,
-        }
-        rel_hc_dub = {
-            "title": "DUNE: PART THREE (2026) 1080p HC DCPRip AAC5 1 [PT-BR Dub]",
-            "size": 3 * 1024 * 1024 * 1024,
-            "approved": False,
-            "protocol": "torrent",
-            "seeders": 12,
-            "customFormatScore": 0,
-            "quality": {"quality": {"name": "HDTV-1080p"}},
-            "languages": [{"name": "Portuguese"}],
-            "rejections": ["Hardcoded subtitles not wanted"],
-        }
-        self.assertEqual(self.client.classify_movie_release(rel_hc_dub, dune_three), "rejected")
-
-        # Foreign-language only release (without HC) -> rejected
-        rel_foreign = {
-            "title": "Wildwood.2026.1080p.WEB-DL.FRENCH.x264",
-            "size": 4 * 1024 * 1024 * 1024,
-            "approved": False,
-            "protocol": "torrent",
-            "seeders": 10,
-            "customFormatScore": 0,
-            "quality": {"quality": {"name": "WEBDL-1080p"}},
-            "languages": [{"name": "French"}],
-            "rejections": ["Unknown Movie"],
-        }
-        self.assertEqual(self.client.classify_movie_release(rel_foreign, theatrical_movie), "rejected")
-
-        # Spam release marker (1XBET) -> rejected
-        rel_spam = {**rel_cam_ok, "title": "Wildwood.2026.1080p.HDCAM.1XBET"}
-        self.assertEqual(self.client.classify_movie_release(rel_spam, theatrical_movie), "rejected")
-
-        # Ranking: approved 1080p always outranks CAM even with lower seeders/size
-        rel_1080 = {
-            "title": "Wildwood.2026.1080p.WEB-DL.x265",
-            "size": 5 * 1024 * 1024 * 1024,
-            "approved": True,
-            "seeders": 4,
-            "customFormatScore": 250,
-            "qualityWeight": 10,
-            "quality": {"quality": {"name": "WEBDL-1080p"}},
-        }
-        rel_cam_big = {
-            **rel_cam_ok,
-            "seeders": 500,
-            "customFormatScore": 0,
-            "qualityWeight": 1,
-            "size": 8 * 1024 * 1024 * 1024,
-        }
-        self.assertGreater(
-            self.client._rank_movie_release(rel_1080),
-            self.client._rank_movie_release(rel_cam_big),
+        # Unapproved release with empty rejections is also rejected
+        self.assertEqual(
+            self.client.classify_movie_release({**base_rel, "approved": False, "rejections": []}, movie),
+            "rejected",
         )
+
+        # Dict-formatted 'Unknown Movie' rejection reaches Tier 2 AI
+        rel_dict_unknown = {**base_rel, "approved": False, "rejections": [{"reason": "Unknown Movie"}]}
+        self.assertEqual(self.client.classify_movie_release(rel_dict_unknown, movie), "tier2_candidate")
+
+        # 2. No false positives on Radarr-approved releases (titles containing Cam/TS/HC, low-seed private, Usenet, approved CAM)
+        approved_cases = [
+            {**base_rel, "title": "Cam.2018.1080p.WEB-DL.x264-GRP"},
+            {**base_rel, "title": "Taylor.Swift.TS.Tour.2023.1080p.WEB-DL"},
+            {**base_rel, "title": "Wildwood.2026.1080p.BluRay-HC"},
+            {**base_rel, "seeders": 2},
+            {**base_rel, "protocol": "usenet", "seeders": 0},
+            {**base_rel, "title": "Wildwood.2026.HDCAM-GRP", "quality": {"quality": {"id": 1, "name": "CAM"}}},
+        ]
+        for rel_ok in approved_cases:
+            self.assertEqual(
+                self.client.classify_movie_release(rel_ok, movie),
+                "tier1_eligible",
+                f"Expected tier1_eligible for approved release {rel_ok['title']!r}",
+            )
+
+        # 3. Configurable generic min_seeders (default 1; 0 disables; custom e.g. 3)
+        rel_zero_seed = {**base_rel, "seeders": 0}
+        self.assertEqual(self.client.classify_movie_release(rel_zero_seed, movie), "rejected")
+        self.assertEqual(self.client.classify_movie_release(rel_zero_seed, movie, min_seeders=0), "tier1_eligible")
+        self.assertEqual(self.client.classify_movie_release({**base_rel, "seeders": 2}, movie, min_seeders=3), "rejected")
+        self.assertEqual(self.client.classify_movie_release({**base_rel, "seeders": 3}, movie, min_seeders=3), "tier1_eligible")
+
+        # 4. Configurable optional min_custom_format_score (None defers to Radarr)
+        rel_neg_cf = {**base_rel, "customFormatScore": -10000}
+        self.assertEqual(self.client.classify_movie_release(rel_neg_cf, movie), "tier1_eligible")
+        self.assertEqual(self.client.classify_movie_release(rel_neg_cf, movie, min_custom_format_score=-1000), "rejected")
+        self.assertEqual(
+            self.client.classify_movie_release({**base_rel, "customFormatScore": -1000}, movie, min_custom_format_score=-1000),
+            "tier1_eligible",
+        )
+
+        # 5. JSON null resilience across nested fields (must not raise AttributeError)
+        null_movie = {**movie, "originalLanguage": {"name": None}, "title": None, "cleanTitle": None}
+        null_releases = [
+            {**base_rel, "quality": None},
+            {**base_rel, "quality": {"quality": None}},
+            {**base_rel, "quality": {"quality": {"id": None, "name": None}}},
+            {**base_rel, "approved": False, "rejections": [{"reason": None}, "Unknown Movie"]},
+            {**base_rel, "languages": [{"name": None}, None]},
+        ]
+        for nr in null_releases:
+            self.assertIn(self.client.classify_movie_release(nr, null_movie), ("tier1_eligible", "tier2_candidate", "rejected"))
+            self.assertIsInstance(self.client._rank_movie_release(nr), tuple)
+
+        # 6. Ranking: approved outranks unapproved; higher CF score outranks lower
+        rel_1080 = {**base_rel, "customFormatScore": 250, "qualityWeight": 10, "seeders": 4}
+        rel_unapproved = {**base_rel, "approved": False, "customFormatScore": 500, "qualityWeight": 20, "seeders": 500}
+        self.assertGreater(self.client._rank_movie_release(rel_1080), self.client._rank_movie_release(rel_unapproved))
 
     def test_classify_movie_release(self):
         movie = {"id": 1, "title": "Inception", "cleanTitle": "inception"}
@@ -410,6 +439,82 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_kwargs["guid"], "guid-77-tier2")
         self.assertEqual(call_kwargs["indexer_id"], 4)
 
+    async def test_run_missing_movie_search_tier2_ranks_before_slicing_and_passes_metadata(self):
+        """Tier 2 candidates are ranked before [:25] slicing and include language/rejection metadata."""
+        now = datetime.now(timezone.utc)
+        released_date = (now - timedelta(days=5)).strftime("%Y-%m-%d")
+
+        movies_mock = [
+            {
+                "id": 88,
+                "title": "Dune Part Two",
+                "cleanTitle": "duneparttwo",
+                "originalLanguage": {"name": "English"},
+                "year": 2024,
+                "monitored": True,
+                "hasFile": False,
+                "digitalRelease": released_date,
+                "alternateTitles": [{"title": "Dune II"}, None],
+            }
+        ]
+
+        # Build 30 low-ranked candidates + 1 high-ranked candidate at index 30 (beyond [:25] if unsorted)
+        releases_mock = [
+            {
+                "guid": f"guid-low-{i}",
+                "title": f"Dune.II.2024.720p.WEB-DL.v{i}",
+                "size": 2 * 1024 * 1024 * 1024,
+                "approved": False,
+                "rejections": ["Unknown Movie"],
+                "indexerId": 4,
+                "protocol": "torrent",
+                "seeders": 5,
+                "customFormatScore": 0,
+                "qualityWeight": 5,
+                "quality": {"quality": {"name": "WEBDL-720p"}},
+                "languages": [{"name": "English"}],
+            }
+            for i in range(30)
+        ]
+        releases_mock.append(
+            {
+                "guid": "guid-best-beyond-25",
+                "title": "Dune.II.2024.2160p.REMUX",
+                "size": 20 * 1024 * 1024 * 1024,
+                "approved": False,
+                "rejections": ["Unknown Movie"],
+                "indexerId": 4,
+                "protocol": "torrent",
+                "seeders": 80,
+                "customFormatScore": 500,
+                "qualityWeight": 25,
+                "quality": {"quality": {"name": "Remux-2160p"}},
+                "languages": [{"name": "English"}],
+            }
+        )
+
+        self.client.get_all_movies = AsyncMock(return_value=movies_mock)
+        self.client.get_movie_releases = AsyncMock(return_value=releases_mock)
+        self.client.grab_release = AsyncMock(return_value={"status": "ok"})
+        self.mock_ai.evaluate_missing_movie = AsyncMock(
+            return_value=BackfillPackMatchResult(
+                matched_guid="guid-best-beyond-25",
+                confidence=0.96,
+                reasoning="Top ranked Remux match.",
+                model_name="MockAI",
+            )
+        )
+
+        grabbed = await self.client.run_missing_movie_search(ai_provider=self.mock_ai)
+        self.assertEqual(grabbed, 1)
+        movie_info_arg, candidates_arg = self.mock_ai.evaluate_missing_movie.call_args[0]
+        self.assertEqual(movie_info_arg["originalLanguage"], "English")
+        self.assertEqual(movie_info_arg["aliases"], ["Dune II"])
+        self.assertEqual(len(candidates_arg), 25)
+        self.assertEqual(candidates_arg[0]["guid"], "guid-best-beyond-25")
+        self.assertEqual(candidates_arg[0]["languages"], ["English"])
+        self.assertEqual(candidates_arg[0]["rejections"], ["unknown movie"])
+
     async def test_automation_worker_loop_handles_movie_search_event(self):
         """Worker loop responds to movie_search_event and triggers search."""
         cfg = AppConfig()
@@ -458,6 +563,8 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
             "RADARR_MOVIE_SEARCH_MIN_RELEASE_DELAY_DAYS": "3",
             "RADARR_MOVIE_SEARCH_MAX_MOVIES_PER_RUN": "12",
             "RADARR_MOVIE_SEARCH_COOLDOWN_DAYS": "14",
+            "RADARR_MOVIE_SEARCH_MIN_SEEDERS": "3",
+            "RADARR_MOVIE_SEARCH_MIN_CUSTOM_FORMAT_SCORE": "-500",
             "EXTRACTION_STAGING_SUFFIX": "_unpacked",
         }
         with patch.dict("os.environ", env_vars, clear=False):
@@ -467,7 +574,14 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(loaded.radarr.missing_movie_search.min_release_delay_days, 3)
             self.assertEqual(loaded.radarr.missing_movie_search.max_movies_per_run, 12)
             self.assertEqual(loaded.radarr.missing_movie_search.movie_cooldown_days, 14)
+            self.assertEqual(loaded.radarr.missing_movie_search.min_seeders, 3)
+            self.assertEqual(loaded.radarr.missing_movie_search.min_custom_format_score, -500)
             self.assertEqual(loaded.extraction.staging_suffix, "_unpacked")
+
+        with patch.dict("os.environ", {"RADARR_MOVIE_SEARCH_MIN_SEEDERS": "0", "RADARR_MOVIE_SEARCH_MIN_CUSTOM_FORMAT_SCORE": ""}, clear=False):
+            loaded_zero = load_config("/tmp/nonexistent_aimportarr_test_config.yml")
+            self.assertEqual(loaded_zero.radarr.missing_movie_search.min_seeders, 0)
+            self.assertIsNone(loaded_zero.radarr.missing_movie_search.min_custom_format_score)
 
 
 if __name__ == "__main__":
