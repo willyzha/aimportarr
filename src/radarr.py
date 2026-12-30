@@ -41,11 +41,15 @@ EXISTING_FILE_MOVIE_REJECTION_PATTERNS = (
     "existing file meets cutoff",
 )
 
+# Note: Intentionally excludes "unable to parse" because when Radarr cannot parse
+# a release title it lacks reliable quality/source metadata. For "Unknown Movie"
+# rejections, Radarr short-circuits and skips quality-profile and Custom Format
+# checks, so classify_movie_release() validates Tier 2 candidates against the
+# movie's live Radarr quality profile before sending them to AI.
 TITLE_MISMATCH_MOVIE_REJECTION_PATTERNS = (
     "unknown movie",
     "no movie",
     "not matched to any movie",
-    "unable to parse",
 )
 
 
@@ -1238,6 +1242,77 @@ class RadarrClient:
     # Missing Movie Search Engine (Radarr)
     # =========================================================================
 
+    async def get_quality_profiles(self) -> Dict[int, Dict[str, Any]]:
+        """Fetch Radarr's live quality profiles keyed by profile ID."""
+        try:
+            data = await self._get("qualityprofile")
+            if not isinstance(data, list):
+                return {}
+            return {
+                int(p["id"]): p
+                for p in data
+                if isinstance(p, dict) and p.get("id") is not None
+            }
+        except Exception as e:
+            logger.warning(f"  ⚠️ Failed to fetch Radarr quality profiles: {e}")
+            return {}
+
+    @staticmethod
+    def parse_quality_profile_rules(profile: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Parse a live Radarr quality profile into allowed quality IDs, low-to-high
+        group ranks (preserving Radarr's item ordering), and minFormatScore.
+        """
+        if not isinstance(profile, dict):
+            return None
+
+        allowed_quality_ids = set()
+        quality_group_ranks: Dict[int, int] = {}
+        items = profile.get("items") or []
+        if isinstance(items, list):
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict) or not item.get("allowed"):
+                    continue
+                sub_items = item.get("items") or []
+                if isinstance(sub_items, list) and sub_items:
+                    # Radarr v3 controls `allowed` only on the parent group; child entries
+                    # routinely carry `"allowed": false` (e.g. Recyclarr/TRaSH-synced profiles).
+                    for sub in sub_items:
+                        if not isinstance(sub, dict):
+                            continue
+                        q = sub.get("quality")
+                        if isinstance(q, dict) and q.get("id") is not None:
+                            try:
+                                qid = int(q["id"])
+                            except (TypeError, ValueError):
+                                continue
+                            allowed_quality_ids.add(qid)
+                            quality_group_ranks[qid] = idx
+                else:
+                    q = item.get("quality")
+                    if isinstance(q, dict) and q.get("id") is not None:
+                        try:
+                            qid = int(q["id"])
+                        except (TypeError, ValueError):
+                            continue
+                        allowed_quality_ids.add(qid)
+                        quality_group_ranks[qid] = idx
+
+        raw_min_cf = profile.get("minFormatScore")
+        min_format_score: Optional[int] = None
+        if raw_min_cf is not None:
+            try:
+                min_format_score = int(raw_min_cf)
+            except (TypeError, ValueError):
+                min_format_score = None
+
+        return {
+            "allowed_quality_ids": allowed_quality_ids,
+            "quality_group_ranks": quality_group_ranks,
+            "min_format_score": min_format_score,
+            "name": str(profile.get("name") or ""),
+        }
+
     async def get_movie_releases(self, movie_id: int) -> List[Dict[str, Any]]:
         """Query Radarr's Interactive Search endpoint for all releases of a specific movie."""
         url = f"{self.base_url}/api/v3/release"
@@ -1378,14 +1453,29 @@ class RadarrClient:
         return names
 
     @classmethod
-    def _rank_movie_release(cls, release: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
-        """Rank Radarr-approved releases first, then by customFormatScore, qualityWeight, seeders, and size."""
+    def _rank_movie_release(
+        cls,
+        release: Dict[str, Any],
+        quality_profile: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, int, int, int, int, int]:
+        """
+        Rank Radarr-approved releases first, then by the live Radarr profile's
+        quality-group tier (so cross-tier hierarchy is respected), then by
+        customFormatScore (so CF preferences break ties within grouped qualities,
+        e.g. Bluray/WEBDL-1080p beating fallback Remux-1080p inside the same group),
+        followed by qualityWeight, seeders, and size.
+        """
         approved_rank = 1 if release.get("approved") else 0
+        rules = cls.parse_quality_profile_rules(quality_profile)
+        if rules is not None:
+            group_rank = rules["quality_group_ranks"].get(cls._extract_quality_id(release), -1)
+        else:
+            group_rank = 0
         score = int(release.get("customFormatScore") or 0)
         qw = int(release.get("qualityWeight") or cls._extract_quality_id(release))
         seeders = int(release.get("seeders") or 0)
         size = int(release.get("size") or 0)
-        return (approved_rank, score, qw, seeders, size)
+        return (approved_rank, group_rank, score, qw, seeders, size)
 
     @classmethod
     def classify_movie_release(
@@ -1394,6 +1484,7 @@ class RadarrClient:
         movie: Dict[str, Any],
         min_seeders: int = 1,
         min_custom_format_score: Optional[int] = None,
+        quality_profile: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Classify a Radarr release candidate using an allowlist-only model that defers
@@ -1402,8 +1493,12 @@ class RadarrClient:
                             quality/cutoff rules with a clean title match and no extra sequel token).
         - 'tier2_candidate': Rejected solely for title-matching issues (e.g. 'Unknown Movie')
                              with zero profile/quality/language/CF/seeder/blocklist rejections.
+                             When `quality_profile` is supplied, also enforces the live profile's
+                             allowed quality IDs and minFormatScore because Radarr short-circuits
+                             those checks whenever title matching fails.
         - 'rejected': Empty title, <100MB sample/trailer, below configured min_seeders or
-                      min_custom_format_score, or rejected by Radarr for any non-title reason.
+                      min_custom_format_score, disallowed by the live Radarr quality profile on
+                      title-mismatch releases, or rejected by Radarr for any non-title reason.
         """
         title = str(release.get("title") or "").strip()
         size = int(release.get("size") or 0)
@@ -1438,6 +1533,24 @@ class RadarrClient:
                 return "rejected"
 
         if has_title_mismatch:
+            # Radarr short-circuits profile/quality/CF checks when it cannot match the movie
+            # title ("Unknown Movie"), omitting "<Quality> is not wanted in profile" and
+            # CF-minimum rejections. Validate against the movie's live Radarr quality profile
+            # so unchecked formats (e.g. SDTV, DVD, CAM, 2160p) and sub-minimum CF scores
+            # cannot slip past Radarr rules via Tier 2 AI.
+            rules = cls.parse_quality_profile_rules(quality_profile)
+            if rules is not None:
+                qid = cls._extract_quality_id(release)
+                if rules["allowed_quality_ids"] and qid not in rules["allowed_quality_ids"]:
+                    return "rejected"
+                if rules["min_format_score"] is not None:
+                    min_cf = rules["min_format_score"]
+                    # On "Unknown Movie" releases Radarr short-circuits CF evaluation to
+                    # customFormatScore=0 / customFormats=[], so only enforce a positive
+                    # minFormatScore when Radarr actually evaluated CFs.
+                    cfs_evaluated = bool(release.get("customFormats")) or cf_score != 0
+                    if cf_score < min_cf and (min_cf <= 0 or cfs_evaluated):
+                        return "rejected"
             return "tier2_candidate"
 
         # Rejections were solely existing-file/cutoff related: guard against wrong-movie/sequel false positives
@@ -1585,6 +1698,10 @@ class RadarrClient:
         target_movies = active_movies[:max_movies]
         logger.info(f"  🎬 Found {len(active_movies)} eligible missing movie(s). Processing top {len(target_movies)}...")
 
+        quality_profiles: Dict[int, Dict[str, Any]] = {}
+        if any(m.get("qualityProfileId") is not None for m in target_movies):
+            quality_profiles = await self.get_quality_profiles()
+
         grabbed_count = 0
         for m in target_movies:
             mid = int(m["id"])
@@ -1592,6 +1709,14 @@ class RadarrClient:
             year = m.get("year") or ""
             movie_label = f"{title} ({year})" if year else title
             retry_key = f"movie_retry:radarr:{mid}"
+
+            movie_profile: Optional[Dict[str, Any]] = None
+            raw_pid = m.get("qualityProfileId")
+            if raw_pid is not None:
+                try:
+                    movie_profile = quality_profiles.get(int(raw_pid))
+                except (TypeError, ValueError):
+                    movie_profile = None
 
             metrics.update_task_status(
                 "missing_movie_search",
@@ -1634,6 +1759,7 @@ class RadarrClient:
                     m,
                     min_seeders=self.missing_movie_config.min_seeders,
                     min_custom_format_score=self.missing_movie_config.min_custom_format_score,
+                    quality_profile=movie_profile,
                 )
                 if cls == "tier1_eligible":
                     tier1_candidates.append(rel)
@@ -1647,7 +1773,10 @@ class RadarrClient:
 
             # Tier 1 in-memory match (0 AI tokens)
             if tier1_candidates:
-                tier1_candidates.sort(key=self._rank_movie_release, reverse=True)
+                tier1_candidates.sort(
+                    key=lambda r: self._rank_movie_release(r, quality_profile=movie_profile),
+                    reverse=True,
+                )
                 winning_rel = tier1_candidates[0]
                 decider_model = "Radarr (Direct Match)"
                 conf = 1.0
@@ -1656,7 +1785,10 @@ class RadarrClient:
 
             # Tier 2 AI matcher fallback
             elif tier2_candidates and ai_provider:
-                tier2_candidates.sort(key=self._rank_movie_release, reverse=True)
+                tier2_candidates.sort(
+                    key=lambda r: self._rank_movie_release(r, quality_profile=movie_profile),
+                    reverse=True,
+                )
                 logger.info(f"  🤖 Evaluating {len(tier2_candidates)} rejected candidate(s) for '{movie_label}' with AI...")
                 orig_lang_obj = m.get("originalLanguage")
                 orig_lang_name = (

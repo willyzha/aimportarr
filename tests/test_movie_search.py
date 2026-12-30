@@ -583,6 +583,289 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(loaded_zero.radarr.missing_movie_search.min_seeders, 0)
             self.assertIsNone(loaded_zero.radarr.missing_movie_search.min_custom_format_score)
 
+    def test_live_quality_profile_guard_and_group_ranking(self):
+        """
+        Verify Radarr's short-circuit on 'Unknown Movie' cannot bypass unchecked qualities
+        or minFormatScore, 'Unable to parse release' is excluded from Tier 2, and ranking
+        respects profile group tiers before Custom Format score.
+        """
+        profile_9 = {
+            "id": 9,
+            "name": "Efficient 1080p",
+            "minFormatScore": -200,
+            "items": [
+                {"quality": {"id": 0, "name": "Unknown"}, "items": [], "allowed": False},
+                {"quality": {"id": 25, "name": "CAM"}, "items": [], "allowed": False},
+                {"quality": {"id": 1, "name": "SDTV"}, "items": [], "allowed": False},
+                {"quality": {"id": 31, "name": "Remux-2160p"}, "items": [], "allowed": False},
+                {"quality": {"id": 9, "name": "HDTV-1080p"}, "items": [], "allowed": True},
+                {
+                    "id": 1001,
+                    "name": "1080p",
+                    "allowed": True,
+                    "items": [
+                        {"quality": {"id": 3, "name": "WEBDL-1080p"}, "items": [], "allowed": True},
+                        {"quality": {"id": 7, "name": "Bluray-1080p"}, "items": [], "allowed": True},
+                        {"quality": {"id": 30, "name": "Remux-1080p"}, "items": [], "allowed": True},
+                    ],
+                },
+            ],
+        }
+        rules = self.client.parse_quality_profile_rules(profile_9)
+        self.assertEqual(rules["allowed_quality_ids"], {9, 3, 7, 30})
+        self.assertEqual(rules["min_format_score"], -200)
+        self.assertLess(rules["quality_group_ranks"][9], rules["quality_group_ranks"][3])
+        self.assertEqual(rules["quality_group_ranks"][3], rules["quality_group_ranks"][7])
+        self.assertEqual(rules["quality_group_ranks"][7], rules["quality_group_ranks"][30])
+
+        movie = {"id": 301, "title": "Dune Part Two", "cleanTitle": "duneparttwo", "qualityProfileId": 9}
+        base_unknown = {
+            "title": "Dune.II.2024.Release",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 10,
+            "customFormatScore": 0,
+            "rejections": ["Unknown Movie. Unable to match to correct movie using release title."],
+        }
+
+        # Disallowed qualities short-circuited by 'Unknown Movie' -> rejected
+        for qid, qname in [(1, "SDTV"), (25, "CAM"), (31, "Remux-2160p"), (0, "Unknown")]:
+            rel = {**base_unknown, "quality": {"quality": {"id": qid, "name": qname}}}
+            self.assertEqual(
+                self.client.classify_movie_release(rel, movie, quality_profile=profile_9),
+                "rejected",
+                f"Expected rejected for disallowed quality {qname}",
+            )
+
+        # 'Unable to parse release' excluded from Tier 2 even with an allowed quality
+        rel_unparseable = {
+            **base_unknown,
+            "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
+            "rejections": ["Unable to parse release"],
+        }
+        self.assertEqual(
+            self.client.classify_movie_release(rel_unparseable, movie, quality_profile=profile_9),
+            "rejected",
+        )
+
+        # Allowed quality with CF below profile minFormatScore (-10000 < -200) -> rejected
+        rel_bad_cf = {
+            **base_unknown,
+            "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
+            "customFormatScore": -10000,
+        }
+        self.assertEqual(
+            self.client.classify_movie_release(rel_bad_cf, movie, quality_profile=profile_9),
+            "rejected",
+        )
+
+        # Allowed WEBDL-1080p (cf=0) and fallback Remux-1080p (cf=-100 >= -200) -> tier2_candidate
+        rel_web = {**base_unknown, "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}}, "customFormatScore": 0}
+        rel_remux = {**base_unknown, "quality": {"quality": {"id": 30, "name": "Remux-1080p"}}, "customFormatScore": -100}
+        self.assertEqual(
+            self.client.classify_movie_release(rel_web, movie, quality_profile=profile_9),
+            "tier2_candidate",
+        )
+        self.assertEqual(
+            self.client.classify_movie_release(rel_remux, movie, quality_profile=profile_9),
+            "tier2_candidate",
+        )
+
+        # Cross-tier ranking: WEBDL-1080p (cf=0) outranks HDTV-1080p (cf=250)
+        rel_hdtv = {
+            **base_unknown,
+            "quality": {"quality": {"id": 9, "name": "HDTV-1080p"}},
+            "customFormatScore": 250,
+            "qualityWeight": 1601,
+        }
+        rel_web_ranked = {**rel_web, "qualityWeight": 1701}
+        rel_bd_ranked = {
+            **base_unknown,
+            "quality": {"quality": {"id": 7, "name": "Bluray-1080p"}},
+            "customFormatScore": 250,
+            "qualityWeight": 1801,
+        }
+        rel_remux_ranked = {**rel_remux, "qualityWeight": 1901}
+        self.assertGreater(
+            self.client._rank_movie_release(rel_web_ranked, quality_profile=profile_9),
+            self.client._rank_movie_release(rel_hdtv, quality_profile=profile_9),
+        )
+        # Within same 1080p group: CF score breaks ties (Bluray +250 > WEBDL 0 > Remux -100)
+        self.assertGreater(
+            self.client._rank_movie_release(rel_bd_ranked, quality_profile=profile_9),
+            self.client._rank_movie_release(rel_web_ranked, quality_profile=profile_9),
+        )
+        self.assertGreater(
+            self.client._rank_movie_release(rel_web_ranked, quality_profile=profile_9),
+            self.client._rank_movie_release(rel_remux_ranked, quality_profile=profile_9),
+        )
+
+    def test_grouped_children_allowed_false_and_positive_min_format_score(self):
+        """
+        Radarr v3 edge cases:
+        1. Child items inside an `allowed: True` group often carry `allowed: False`
+           and must still be treated as allowed with the parent group's rank.
+        2. Profiles with positive `minFormatScore` must not reject unevaluated
+           'Unknown Movie' candidates (customFormatScore=0, customFormats=[]),
+           while still rejecting evaluated sub-minimum CF scores.
+        """
+        profile_trash = {
+            "id": 10,
+            "name": "[Anime] SQP-1080p",
+            "minFormatScore": 100,
+            "items": [
+                {"quality": {"id": 9, "name": "HDTV-1080p"}, "items": [], "allowed": True},
+                {
+                    "id": 1001,
+                    "name": "WEB 1080p",
+                    "allowed": True,
+                    "items": [
+                        {"quality": {"id": 3, "name": "WEBDL-1080p"}, "items": [], "allowed": False},
+                        {"quality": {"id": 15, "name": "WEBRip-1080p"}, "items": [], "allowed": False},
+                    ],
+                },
+            ],
+        }
+        rules = self.client.parse_quality_profile_rules(profile_trash)
+        self.assertEqual(rules["allowed_quality_ids"], {9, 3, 15})
+        self.assertEqual(rules["quality_group_ranks"][3], rules["quality_group_ranks"][15])
+        self.assertGreater(rules["quality_group_ranks"][3], rules["quality_group_ranks"][9])
+
+        movie = {"id": 302, "title": "Suzume", "cleanTitle": "suzume", "qualityProfileId": 10}
+        rel_hdtv = {
+            "title": "Suzume.no.Tojimari.2022.1080p.HDTV",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 10,
+            "customFormatScore": 0,
+            "customFormats": [],
+            "quality": {"quality": {"id": 9, "name": "HDTV-1080p"}},
+            "qualityWeight": 1601,
+            "rejections": ["Unknown Movie"],
+        }
+        rel_web_unevaluated = {
+            **rel_hdtv,
+            "title": "Suzume.no.Tojimari.2022.1080p.WEB-DL",
+            "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
+            "qualityWeight": 1701,
+        }
+        # Grouped child with allowed: False passes Tier 2 even when minFormatScore=100 & CFs unevaluated
+        self.assertEqual(
+            self.client.classify_movie_release(rel_web_unevaluated, movie, quality_profile=profile_trash),
+            "tier2_candidate",
+        )
+        # Grouped child keeps parent group rank and outranks ungrouped HDTV-1080p
+        self.assertGreater(
+            self.client._rank_movie_release(rel_web_unevaluated, quality_profile=profile_trash),
+            self.client._rank_movie_release(rel_hdtv, quality_profile=profile_trash),
+        )
+        # Evaluated sub-minimum CF scores are still rejected
+        rel_eval_low = {**rel_web_unevaluated, "customFormatScore": 50, "customFormats": [{"name": "SomeCF"}]}
+        rel_eval_neg = {**rel_web_unevaluated, "customFormatScore": -10000, "customFormats": []}
+        self.assertEqual(
+            self.client.classify_movie_release(rel_eval_low, movie, quality_profile=profile_trash),
+            "rejected",
+        )
+        self.assertEqual(
+            self.client.classify_movie_release(rel_eval_neg, movie, quality_profile=profile_trash),
+            "rejected",
+        )
+
+    async def test_run_missing_movie_search_filters_tier2_using_live_quality_profile(self):
+        """End-to-end: disallowed SDTV/Remux-2160p 'Unknown Movie' releases are dropped before AI."""
+        now = datetime.now(timezone.utc)
+        released_date = (now - timedelta(days=5)).strftime("%Y-%m-%d")
+
+        profile_9 = {
+            "id": 9,
+            "name": "Efficient 1080p",
+            "minFormatScore": -200,
+            "items": [
+                {"quality": {"id": 1, "name": "SDTV"}, "items": [], "allowed": False},
+                {"quality": {"id": 31, "name": "Remux-2160p"}, "items": [], "allowed": False},
+                {
+                    "id": 1001,
+                    "name": "1080p",
+                    "allowed": True,
+                    "items": [
+                        {"quality": {"id": 3, "name": "WEBDL-1080p"}, "items": [], "allowed": True},
+                    ],
+                },
+            ],
+        }
+        movies_mock = [
+            {
+                "id": 99,
+                "title": "Dune Part Two",
+                "cleanTitle": "duneparttwo",
+                "year": 2024,
+                "monitored": True,
+                "hasFile": False,
+                "digitalRelease": released_date,
+                "qualityProfileId": 9,
+            }
+        ]
+        releases_mock = [
+            {
+                "guid": "guid-sdtv",
+                "title": "Dune.II.2024.SDTV",
+                "size": 1024 * 1024 * 1024,
+                "approved": False,
+                "protocol": "torrent",
+                "seeders": 50,
+                "customFormatScore": 0,
+                "quality": {"quality": {"id": 1, "name": "SDTV"}},
+                "rejections": ["Unknown Movie"],
+                "indexerId": 4,
+            },
+            {
+                "guid": "guid-4k-remux",
+                "title": "Dune.II.2024.2160p.REMUX",
+                "size": 50 * 1024 * 1024 * 1024,
+                "approved": False,
+                "protocol": "torrent",
+                "seeders": 80,
+                "customFormatScore": 0,
+                "quality": {"quality": {"id": 31, "name": "Remux-2160p"}},
+                "rejections": ["Unknown Movie"],
+                "indexerId": 4,
+            },
+            {
+                "guid": "guid-web-1080p",
+                "title": "Dune.II.2024.1080p.WEB-DL",
+                "size": 6 * 1024 * 1024 * 1024,
+                "approved": False,
+                "protocol": "torrent",
+                "seeders": 20,
+                "customFormatScore": 0,
+                "quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}},
+                "rejections": ["Unknown Movie"],
+                "indexerId": 4,
+            },
+        ]
+
+        self.client.get_all_movies = AsyncMock(return_value=movies_mock)
+        self.client.get_quality_profiles = AsyncMock(return_value={9: profile_9})
+        self.client.get_movie_releases = AsyncMock(return_value=releases_mock)
+        self.client.grab_release = AsyncMock(return_value={"status": "ok"})
+        self.mock_ai.evaluate_missing_movie = AsyncMock(
+            return_value=BackfillPackMatchResult(
+                matched_guid="guid-web-1080p",
+                confidence=0.95,
+                reasoning="Allowed 1080p match.",
+                model_name="MockAI",
+            )
+        )
+
+        grabbed = await self.client.run_missing_movie_search(ai_provider=self.mock_ai)
+        self.assertEqual(grabbed, 1)
+        self.client.get_quality_profiles.assert_called_once()
+        _, candidates_arg = self.mock_ai.evaluate_missing_movie.call_args[0]
+        self.assertEqual([c["guid"] for c in candidates_arg], ["guid-web-1080p"])
+        self.assertEqual(self.client.grab_release.call_args[1]["guid"], "guid-web-1080p")
+
 
 if __name__ == "__main__":
     unittest.main()
