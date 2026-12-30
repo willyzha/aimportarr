@@ -95,6 +95,157 @@ class MissingMovieSearchTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertFalse(self.client.is_movie_eligible_for_search(movie_future, min_release_delay_days=1))
 
+        # 5. Recent theatrical movie (inCinemas 10d ago, no digital release) -> eligible
+        ten_days_ago = (now - timedelta(days=10)).strftime("%Y-%m-%d")
+        movie_theatrical = {
+            "id": 103,
+            "title": "Theatrical Movie",
+            "monitored": True,
+            "hasFile": False,
+            "inCinemas": ten_days_ago,
+        }
+        self.assertTrue(self.client.is_movie_eligible_for_search(movie_theatrical, min_release_delay_days=1))
+
+        # 6. Brand-new theatrical movie (inCinemas 2d ago, < 7d CAM delay) -> ineligible
+        two_days_ago = (now - timedelta(days=2)).strftime("%Y-%m-%d")
+        movie_too_new = {**movie_theatrical, "id": 104, "inCinemas": two_days_ago}
+        self.assertFalse(self.client.is_movie_eligible_for_search(movie_too_new, min_release_delay_days=1))
+
+    def test_cam_and_quality_guardrails(self):
+        now = datetime.now(timezone.utc)
+        in_cinemas_10d = (now - timedelta(days=10)).strftime("%Y-%m-%d")
+        digital_2d = (now - timedelta(days=2)).strftime("%Y-%m-%d")
+
+        theatrical_movie = {
+            "id": 201,
+            "title": "Wildwood",
+            "cleanTitle": "wildwood",
+            "originalLanguage": {"name": "English"},
+            "inCinemas": in_cinemas_10d,
+        }
+
+        # Clean original-language CAM with >= 3 seeders during theatrical window -> tier1_eligible
+        rel_cam_ok = {
+            "title": "Wildwood.2026.1080p.HDCAM.ENG.x264-GROUP",
+            "size": 2 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 5,
+            "customFormatScore": 0,
+            "quality": {"quality": {"name": "CAM"}},
+            "languages": [{"name": "English"}],
+            "rejections": ["CAM is not wanted in profile"],
+        }
+        self.assertEqual(self.client.classify_movie_release(rel_cam_ok, theatrical_movie), "tier1_eligible")
+
+        # CAM for a movie whose digital release is already out -> rejected
+        digital_movie = {**theatrical_movie, "digitalRelease": digital_2d}
+        self.assertEqual(self.client.classify_movie_release(rel_cam_ok, digital_movie), "rejected")
+
+        # Low-seeder torrent (seeders=1) -> rejected
+        rel_low_seed = {**rel_cam_ok, "seeders": 1}
+        self.assertEqual(self.client.classify_movie_release(rel_low_seed, theatrical_movie), "rejected")
+
+        # Negative CF score (-10000) -> rejected
+        rel_bad_cf = {**rel_cam_ok, "customFormatScore": -10000}
+        self.assertEqual(self.client.classify_movie_release(rel_bad_cf, theatrical_movie), "rejected")
+
+        # Fake pre-digital HDTV spam -> rejected
+        rel_fake_hdtv = {
+            "title": "Wildwood 2026 1080p HD h264 ETHEL",
+            "size": 2 * 1024 * 1024 * 1024,
+            "approved": True,
+            "protocol": "torrent",
+            "seeders": 10,
+            "customFormatScore": 0,
+            "quality": {"quality": {"name": "HDTV-1080p"}},
+            "languages": [{"name": "English"}],
+            "rejections": [],
+        }
+        self.assertEqual(self.client.classify_movie_release(rel_fake_hdtv, theatrical_movie), "rejected")
+
+        # Old movie DVD fallback loop ("Behind the Planet of the Apes") -> rejected
+        old_movie = {
+            "id": 202,
+            "title": "Behind the Planet of the Apes",
+            "cleanTitle": "behindtheplanetoftheapes",
+            "originalLanguage": {"name": "English"},
+            "digitalRelease": "1999-01-01",
+        }
+        rel_dvd = {
+            "title": "Behind the Planet of the Apes (1998) DvDrip",
+            "size": 700 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 5,
+            "customFormatScore": 0,
+            "quality": {"quality": {"name": "DVD"}},
+            "languages": [{"name": "English"}],
+            "rejections": ["DVD is not wanted in profile"],
+        }
+        self.assertEqual(self.client.classify_movie_release(rel_dvd, old_movie), "rejected")
+
+        # Hardcoded-sub / foreign-dub release ("Dune Part Three 1080p HC DCPRip [PT-BR Dub]") -> rejected
+        dune_three = {
+            "id": 203,
+            "title": "Dune: Part Three",
+            "cleanTitle": "dunepartthree",
+            "originalLanguage": {"name": "English"},
+            "inCinemas": in_cinemas_10d,
+        }
+        rel_hc_dub = {
+            "title": "DUNE: PART THREE (2026) 1080p HC DCPRip AAC5 1 [PT-BR Dub]",
+            "size": 3 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 12,
+            "customFormatScore": 0,
+            "quality": {"quality": {"name": "HDTV-1080p"}},
+            "languages": [{"name": "Portuguese"}],
+            "rejections": ["Hardcoded subtitles not wanted"],
+        }
+        self.assertEqual(self.client.classify_movie_release(rel_hc_dub, dune_three), "rejected")
+
+        # Foreign-language only release (without HC) -> rejected
+        rel_foreign = {
+            "title": "Wildwood.2026.1080p.WEB-DL.FRENCH.x264",
+            "size": 4 * 1024 * 1024 * 1024,
+            "approved": False,
+            "protocol": "torrent",
+            "seeders": 10,
+            "customFormatScore": 0,
+            "quality": {"quality": {"name": "WEBDL-1080p"}},
+            "languages": [{"name": "French"}],
+            "rejections": ["Unknown Movie"],
+        }
+        self.assertEqual(self.client.classify_movie_release(rel_foreign, theatrical_movie), "rejected")
+
+        # Spam release marker (1XBET) -> rejected
+        rel_spam = {**rel_cam_ok, "title": "Wildwood.2026.1080p.HDCAM.1XBET"}
+        self.assertEqual(self.client.classify_movie_release(rel_spam, theatrical_movie), "rejected")
+
+        # Ranking: approved 1080p always outranks CAM even with lower seeders/size
+        rel_1080 = {
+            "title": "Wildwood.2026.1080p.WEB-DL.x265",
+            "size": 5 * 1024 * 1024 * 1024,
+            "approved": True,
+            "seeders": 4,
+            "customFormatScore": 250,
+            "qualityWeight": 10,
+            "quality": {"quality": {"name": "WEBDL-1080p"}},
+        }
+        rel_cam_big = {
+            **rel_cam_ok,
+            "seeders": 500,
+            "customFormatScore": 0,
+            "qualityWeight": 1,
+            "size": 8 * 1024 * 1024 * 1024,
+        }
+        self.assertGreater(
+            self.client._rank_movie_release(rel_1080),
+            self.client._rank_movie_release(rel_cam_big),
+        )
+
     def test_classify_movie_release(self):
         movie = {"id": 1, "title": "Inception", "cleanTitle": "inception"}
 

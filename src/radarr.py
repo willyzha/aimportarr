@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import shutil
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -31,6 +32,53 @@ from .extractor import (
 from .metrics import metrics
 
 logger = logging.getLogger("aimportarr.radarr")
+
+MIN_MOVIE_TORRENT_SEEDERS = 3
+CAM_THEATRICAL_MIN_DELAY_DAYS = 7
+CAM_THEATRICAL_MAX_AGE_DAYS = 180
+CAM_QUALITY_NAMES = {"cam", "telesync", "telecine"}
+DISALLOWED_FALLBACK_QUALITY_NAMES = {
+    "dvd",
+    "dvd-r",
+    "sdtv",
+    "webdl-480p",
+    "webrip-480p",
+    "bluray-480p",
+    "bluray-576p",
+    "workprint",
+    "br-disk",
+    "regional",
+    "dvdscr",
+}
+HARDCODED_SUB_RE = re.compile(r"\b(hc|korsub|hardsub|hardcoded)\b", re.IGNORECASE)
+CAM_TITLE_RE = re.compile(r"\b(cam|camrip|hdcam|ts|telesync|hdts|tc|telecine)\b", re.IGNORECASE)
+SPAM_TITLE_RE = re.compile(r"\b(1xbet|read[ ._-]+note)\b", re.IGNORECASE)
+FAKE_HDTV_PRE_DIGITAL_RE = re.compile(r"\b1080p\s+hd\s+h264\s+ethe", re.IGNORECASE)
+EXPLICIT_BR_DUB_RE = re.compile(r"\b(pt[-_ ]?br|dublado)\b", re.IGNORECASE)
+BRACKET_DUB_RE = re.compile(r"\[[^\]]*\bdub\b[^\]]*\]", re.IGNORECASE)
+FOREIGN_DUB_TOKEN_RE = re.compile(
+    r"\b(latino|french|truefrench|vff|vfq|german|deutsch|spanish|castellano|russian|hindi|italian|ita|turkish|polish)\b",
+    re.IGNORECASE,
+)
+HARD_MOVIE_RELEASE_DISQUALIFIER_PATTERNS = (
+    "hardcoded sub",
+    "language",
+    "blocklist",
+    "blacklist",
+    "maximum size",
+    "minimum size",
+    "greater than maximum",
+    "smaller than minimum",
+    "not enough seeders",
+    "required terms",
+    "ignored terms",
+    "sample",
+    "workprint",
+    "br-disk",
+    "dvd",
+    "sdtv",
+    "480p",
+)
 
 
 class RadarrClient:
@@ -1287,49 +1335,161 @@ class RadarrClient:
                 return False
 
     @staticmethod
-    def _rank_movie_release(release: Dict[str, Any]) -> Tuple[int, int, int, int]:
-        """Rank releases by customFormatScore, qualityWeight, seeders, and size."""
+    def _parse_iso_date(val: Any) -> Optional[datetime]:
+        """Parse an ISO-8601 date string into a timezone-aware UTC datetime."""
+        if not val or not isinstance(val, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except Exception:
+            return None
+
+    @classmethod
+    def _is_recent_theatrical_awaiting_digital(
+        cls,
+        movie: Dict[str, Any],
+        now_utc: Optional[datetime] = None,
+        cam_delay_days: int = CAM_THEATRICAL_MIN_DELAY_DAYS,
+        max_age_days: int = CAM_THEATRICAL_MAX_AGE_DAYS,
+    ) -> bool:
+        """Return True iff the movie is in a recent theatrical window awaiting digital/physical release."""
+        now = now_utc or datetime.now(timezone.utc)
+        for field in ("digitalRelease", "physicalRelease"):
+            home_dt = cls._parse_iso_date(movie.get(field))
+            if home_dt and now >= home_dt:
+                return False
+
+        cinema_dt = cls._parse_iso_date(movie.get("inCinemas"))
+        if not cinema_dt:
+            return False
+
+        earliest = cinema_dt + timedelta(days=max(0, cam_delay_days))
+        latest = cinema_dt + timedelta(days=max(0, max_age_days))
+        return earliest <= now <= latest
+
+    @staticmethod
+    def _rank_movie_release(release: Dict[str, Any]) -> Tuple[int, int, int, int, int, int]:
+        """Rank approved releases and non-CAM releases above fallbacks, then by CF score, quality, seeders, and size."""
+        title = (release.get("title") or "").strip()
+        q_name = ((release.get("quality") or {}).get("quality") or {}).get("name", "").lower()
+        is_cam = q_name in CAM_QUALITY_NAMES or bool(CAM_TITLE_RE.search(title))
+        approved_rank = 1 if release.get("approved") else 0
+        non_cam_rank = 0 if is_cam else 1
         score = int(release.get("customFormatScore") or 0)
         qw = int(release.get("qualityWeight") or (release.get("quality", {}).get("quality", {}).get("id") or 0))
         seeders = int(release.get("seeders") or 0)
         size = int(release.get("size") or 0)
-        return (score, qw, seeders, size)
+        return (approved_rank, non_cam_rank, score, qw, seeders, size)
 
     @staticmethod
     def classify_movie_release(release: Dict[str, Any], movie: Dict[str, Any]) -> str:
         """
         Classify a Radarr release candidate into:
-        - 'rejected': obvious junk, 0 bytes, etc.
-        - 'tier1_eligible': approved by Radarr or rejected solely by quality/upgrade rules with clean title match
+        - 'rejected': obvious junk, 0 bytes, low seeders, spam, hardcoded subs, foreign dub,
+                      disallowed DVD/SDTV/480p fallback, or CAM outside theatrical window.
+        - 'tier1_eligible': approved by Radarr or rejected solely by quality/upgrade rules
+                            (or CAM-not-wanted during theatrical window) with clean title match.
         - 'tier2_candidate': potential match rejected by Radarr (unknown movie, alias, foreign title)
+                             that passed all hard guardrails.
         """
         title = (release.get("title") or "").strip()
         size = int(release.get("size") or 0)
         if not title or size < 100 * 1024 * 1024:  # Less than 100MB is likely sample/trailer
             return "rejected"
 
-        rejections = [str(r).lower() for r in (release.get("rejections") or [])]
+        protocol = (release.get("protocol") or "").lower()
+        if protocol == "torrent" and int(release.get("seeders") or 0) < MIN_MOVIE_TORRENT_SEEDERS:
+            return "rejected"
+
+        cf_score = int(release.get("customFormatScore") or 0)
+        if cf_score <= -1000:
+            return "rejected"
+
+        if HARDCODED_SUB_RE.search(title) or SPAM_TITLE_RE.search(title):
+            return "rejected"
+
+        orig_lang_obj = movie.get("originalLanguage")
+        orig_lang = (orig_lang_obj.get("name") if isinstance(orig_lang_obj, dict) else "").strip().lower()
+        rel_langs = release.get("languages")
+        if orig_lang and isinstance(rel_langs, list) and rel_langs:
+            lang_names = [
+                (l.get("name") if isinstance(l, dict) else str(l)).strip().lower()
+                for l in rel_langs
+                if l
+            ]
+            lang_names = [n for n in lang_names if n]
+            if lang_names and not any(n in ("unknown", "any", orig_lang) for n in lang_names):
+                return "rejected"
+
+        if orig_lang and orig_lang != "portuguese" and EXPLICIT_BR_DUB_RE.search(title):
+            return "rejected"
+        if orig_lang and BRACKET_DUB_RE.search(title):
+            bracket_text = " ".join(BRACKET_DUB_RE.findall(title))
+            if orig_lang not in bracket_text.lower() and (
+                EXPLICIT_BR_DUB_RE.search(bracket_text) or FOREIGN_DUB_TOKEN_RE.search(bracket_text)
+            ):
+                return "rejected"
+
         is_approved = bool(release.get("approved"))
+        q_name = ((release.get("quality") or {}).get("quality") or {}).get("name", "").lower()
+        is_cam = q_name in CAM_QUALITY_NAMES or bool(CAM_TITLE_RE.search(title))
+        is_theatrical_window = RadarrClient._is_recent_theatrical_awaiting_digital(movie)
+
+        if is_cam and not is_theatrical_window:
+            return "rejected"
+
+        if is_theatrical_window and q_name == "hdtv-1080p":
+            if FAKE_HDTV_PRE_DIGITAL_RE.search(title):
+                return "rejected"
+            if not is_approved and cf_score <= 0:
+                return "rejected"
+
+        if not is_approved and q_name in DISALLOWED_FALLBACK_QUALITY_NAMES:
+            return "rejected"
+
+        raw_rejections = release.get("rejections") or []
+        rejections = [
+            (r.get("reason", "") if isinstance(r, dict) else str(r)).strip().lower()
+            for r in raw_rejections
+            if r
+        ]
+
+        for r_low in rejections:
+            is_cam_profile_rej = is_cam and is_theatrical_window and "not wanted in profile" in r_low
+            if is_cam_profile_rej:
+                continue
+            if any(h in r_low for h in HARD_MOVIE_RELEASE_DISQUALIFIER_PATTERNS):
+                return "rejected"
+            if "not wanted in profile" in r_low:
+                return "rejected"
 
         if is_approved:
             return "tier1_eligible"
 
-        # Check if rejections are ONLY quality/upgrade related
+        # Check if rejections are ONLY quality/upgrade related (or CAM-not-wanted during theatrical window)
         only_quality_rejections = bool(rejections) and all(
-            any(kw in r for kw in (
-                "existing file on disk",
-                "custom format",
-                "quality",
-                "upgrade",
-                "cutoff",
-            ))
+            (
+                (is_cam and is_theatrical_window and "not wanted in profile" in r)
+                or any(
+                    kw in r
+                    for kw in (
+                        "existing file on disk",
+                        "custom format",
+                        "quality",
+                        "upgrade",
+                        "cutoff",
+                    )
+                )
+            )
             for r in rejections
         )
         movie_title = (movie.get("title") or "").lower()
         clean_title = (movie.get("cleanTitle") or "").lower()
         title_lower = title.lower()
 
-        import re
         is_clean_title = is_plausible_title_match(title, movie_title, [clean_title] if clean_title else None)
         sequel_tokens = {"part", "chapter", "sequel", "ii", "iii", "iv", "v", "two", "three", "four", "five", "2", "3", "4", "5"}
         rel_lower_tokens = set(re.findall(r"[a-z0-9]+", title_lower))
@@ -1342,7 +1502,11 @@ class RadarrClient:
         return "tier2_candidate"
 
     @staticmethod
-    def is_movie_eligible_for_search(movie: Dict[str, Any], min_release_delay_days: int = 1) -> bool:
+    def is_movie_eligible_for_search(
+        movie: Dict[str, Any],
+        min_release_delay_days: int = 1,
+        cam_delay_days: int = CAM_THEATRICAL_MIN_DELAY_DAYS,
+    ) -> bool:
         """Determine if a movie is monitored, missing from disk, and released past the grace period."""
         if not movie.get("monitored") or movie.get("hasFile"):
             return False
@@ -1350,25 +1514,28 @@ class RadarrClient:
         status = str(movie.get("status") or "").lower()
         is_available = bool(movie.get("isAvailable"))
 
-        # Look for release dates (digital, physical, or inCinemas)
         now = datetime.now(timezone.utc)
         delay = timedelta(days=max(0, min_release_delay_days))
-        dates_to_check = []
-        for field in ("digitalRelease", "physicalRelease", "inCinemas"):
-            val = movie.get(field)
-            if val and isinstance(val, str):
-                try:
-                    dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    dates_to_check.append(dt)
-                except Exception:
-                    pass
+        home_dates = [
+            dt for dt in (
+                RadarrClient._parse_iso_date(movie.get("digitalRelease")),
+                RadarrClient._parse_iso_date(movie.get("physicalRelease")),
+            )
+            if dt is not None
+        ]
+        cinema_dt = RadarrClient._parse_iso_date(movie.get("inCinemas"))
 
-        if dates_to_check:
-            earliest = min(dates_to_check)
-            if now >= (earliest + delay):
-                return True
+        if home_dates and now >= (min(home_dates) + delay):
+            return True
+
+        if RadarrClient._is_recent_theatrical_awaiting_digital(
+            movie,
+            now_utc=now,
+            cam_delay_days=cam_delay_days,
+        ):
+            return True
+
+        if home_dates or cinema_dt is not None:
             return False
 
         # If no explicit dates, fallback to status

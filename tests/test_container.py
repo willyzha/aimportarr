@@ -1180,6 +1180,8 @@ class ContainerSmokeTests(unittest.TestCase):
 
             # 4. Legacy reasoning migration verification
             import sqlite3
+            from datetime import datetime, timezone, timedelta
+            recent_ts = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
             db_path_legacy = str(Path(tmp_dir) / "test_legacy.db")
             conn = sqlite3.connect(db_path_legacy)
             conn.execute("""
@@ -1199,8 +1201,8 @@ class ContainerSmokeTests(unittest.TestCase):
             """)
             conn.execute("""
             INSERT INTO processed_items (timestamp, app, title, category, status, confidence, model, reasoning, details)
-            VALUES ('2026-10-31T14:21:01Z', 'Sonarr', '[百日谎言].100.Days.of.Deception.S01.Complete', 'already_imported', 'dismissed', 1.0, 'Sonarr (Quality Rule)', 'Season pack delivered 1 missing episode(s); remaining 0 file(s) already on disk at equal/higher quality', 'All file(s) already in library (0 imported, queue cleared)');
-            """)
+            VALUES (?, 'Sonarr', '[百日谎言].100.Days.of.Deception.S01.Complete', 'already_imported', 'dismissed', 1.0, 'Sonarr (Quality Rule)', 'Season pack delivered 1 missing episode(s); remaining 0 file(s) already on disk at equal/higher quality', 'All file(s) already in library (0 imported, queue cleared)');
+            """, (recent_ts,))
             conn.commit()
             conn.close()
 
